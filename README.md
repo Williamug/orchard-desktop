@@ -14,11 +14,24 @@ All checking, updating and upgrading stays in Orchard itself.
 From the menu:
 
 - Each project with problems, most severe first, with its vulnerable packages. Open it in Orchard's dashboard, or show its folder.
+- **Fix vulnerabilities in a pull request…**, for each vulnerable project. See [below](#fixing-vulnerabilities).
 - **Check now** and **Open dashboard**. The dashboard is `orchard serve` on port 8484: the app uses one that is already running, or starts one.
 - **Notify me about new problems**: a notification when a check finds something new, as `orchard check` sends. Click it to open the dashboard.
 - **Start at login**.
 
 The app works with Orchard 2.6 and later. From Orchard 2.7, it reads the results through `orchard check --json`.
+
+## Fixing vulnerabilities
+
+The app never updates anything by itself. Choose **Fix vulnerabilities in a pull request…** and it first shows which packages will be updated, which tests will run, and the branch the pull request is for. After you confirm, it runs `orchard update --security --pull-request` for that project:
+
+- **Your folder stays as it is**, with its branch and uncommitted work. The update happens in a separate copy, starting from the branch on GitHub.
+- **The tests run first:** the `checks` in `~/.orchard.json`, or `php artisan test` if there are none and the project has a `tests` folder. If they fail, nothing is committed or pushed.
+- **Only a new branch is pushed**, and Orchard never merges the pull request.
+
+It needs Orchard 2.9, a branch on GitHub, and the [GitHub CLI](https://cli.github.com), signed in. Versions that `composer.json` doesn't allow stay out of reach: `orchard upgrade` is for those.
+
+## Status
 
 **Status: early.** Made and used on macOS. Windows and Linux builds are made for every change, but not tested by hand yet.
 

@@ -17,6 +17,7 @@ use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem,
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -29,6 +30,8 @@ const MAX_PROBLEMS: usize = 8;
 const NOTIFIED_PROJECTS: usize = 2;
 const INSTALL_URL: &str = "https://github.com/Williamug/orchard/blob/main/docs/installation.md";
 const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "unknown"];
+/// Run when no checks are configured and the project has a tests folder
+const DEFAULT_CHECK: &str = "php artisan test";
 
 /// What the app knows, shared between the menu and the background checks.
 #[derive(Default)]
@@ -44,6 +47,10 @@ struct AppState {
     settings: Settings,
     /// The "Checked … ago" line, updated every minute without rebuilding the menu
     status_item: Option<MenuItem<Wry>>,
+    /// The project being updated. One at a time.
+    updating: Option<String>,
+    /// Pull requests opened from the menu, by project path
+    pull_requests: BTreeMap<String, String>,
 }
 
 /// A copy of what the menu shows. The tray is updated on the main thread, so the state's lock must not be
@@ -55,6 +62,8 @@ struct View {
     projects: Vec<ProjectProblems>,
     checked: Option<SystemTime>,
     notifications: bool,
+    updating: Option<String>,
+    pull_requests: BTreeMap<String, String>,
 }
 
 impl AppState {
@@ -66,6 +75,8 @@ impl AppState {
             projects: self.projects.clone(),
             checked: self.checked,
             notifications: self.settings.notifications,
+            updating: self.updating.clone(),
+            pull_requests: self.pull_requests.clone(),
         }
     }
 }
@@ -168,6 +179,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .manage(Mutex::new(AppState::default()))
         .setup(|app| {
@@ -249,6 +261,12 @@ fn on_menu(app: &AppHandle, id: &str) {
         _ => {
             if let Some(path) = id.strip_prefix("open:") {
                 open_dashboard(app, Some(path.to_string()));
+            } else if let Some(path) = id.strip_prefix("fix:") {
+                let (app, path) = (app.clone(), path.to_string());
+                // Dialogs wait for an answer, which must not happen on the main thread
+                thread::spawn(move || fix(&app, &path));
+            } else if let Some(url) = id.strip_prefix("pr:") {
+                let _ = app.opener().open_url(url, None::<&str>);
             } else if let Some(path) = id.strip_prefix("reveal:") {
                 let _ = app.opener().reveal_item_in_dir(path);
             }
@@ -558,7 +576,9 @@ fn update_status(app: &AppHandle) {
 }
 
 fn status(state: &View) -> String {
-    if state.checking {
+    if let Some(name) = &state.updating {
+        format!("Updating {name}…")
+    } else if state.checking {
         "Checking…".to_string()
     } else if let Some(error) = &state.last_error {
         format!("Last check failed: {}", truncate(error, 60))
@@ -607,6 +627,19 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
             entries.push(Box::new(text(&format!("and {} more", project.problems.len() - MAX_PROBLEMS))?));
         }
         entries.push(Box::new(PredefinedMenuItem::separator(app)?));
+        if let Some(url) = state.pull_requests.get(&project.path) {
+            entries.push(Box::new(action(&format!("pr:{url}"), "Open the pull request")?));
+        } else if !project.vulnerabilities.is_empty() {
+            let label = if state.updating.as_deref() == Some(project.name.as_str()) {
+                "Updating…"
+            } else {
+                "Fix vulnerabilities in a pull request…"
+            };
+            let id = format!("fix:{}", project.path);
+            // Not while checking either: the check reads the projects that the update changes
+            let enabled = state.updating.is_none() && !state.checking;
+            entries.push(Box::new(MenuItem::with_id(app, id, label, enabled, None::<&str>)?));
+        }
         entries.push(Box::new(action(&format!("open:{}", project.path), "Open in dashboard")?));
         entries.push(Box::new(action(&format!("reveal:{}", project.path), reveal_label())?));
 
@@ -629,6 +662,160 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
     items.push(Box::new(action("quit", "Quit Orchard")?));
 
     Ok((menu(&items)?, Some(status_item)))
+}
+
+/// Update one project's vulnerable packages in a pull request, after showing what will happen.
+///
+/// All git and Composer work is Orchard's: the update runs in a separate copy of the repository, on a new branch, so
+/// the project's folder and its checked out branch stay as they are. Nothing is merged.
+fn fix(app: &AppHandle, path: &str) {
+    let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+    {
+        let state = app.state::<Mutex<AppState>>();
+        let mut state = state.lock().unwrap();
+        if state.updating.is_some() || state.checking {
+            return;
+        }
+        state.updating = Some(name.clone());
+    }
+    refresh(app);
+
+    let result = fix_project(app, path, &name);
+
+    app.state::<Mutex<AppState>>().lock().unwrap().updating = None;
+    match result {
+        Ok(Some(PullRequest { url, warning })) => {
+            app.state::<Mutex<AppState>>().lock().unwrap().pull_requests.insert(path.to_string(), url);
+            let body = "Review it and merge it when you're ready. It's in the menu too.";
+            let _ = app
+                .notification()
+                .builder()
+                .title(format!("Pull request opened for {name}"))
+                .body(warning.map_or(body.to_string(), |warning| format!("{}. {body}", truncate(&warning, 80))))
+                .show();
+            refresh(app);
+            check(app);
+        }
+        Ok(None) => refresh(app),
+        Err(message) => {
+            refresh(app);
+            app.dialog()
+                .message(message)
+                .title(format!("{name} was not updated"))
+                .kind(MessageDialogKind::Warning)
+                .blocking_show();
+        }
+    }
+}
+
+struct PullRequest {
+    url: String,
+    /// What the update could not fix, such as "Still vulnerable: laravel/framework"
+    warning: Option<String>,
+}
+
+/// Returns the pull request, None if the update was cancelled, or why it failed.
+fn fix_project(app: &AppHandle, path: &str, name: &str) -> Result<Option<PullRequest>, String> {
+    let update = ["update", "--path", path, "--security", "--pull-request"];
+
+    // First ask Orchard what it would do, which changes nothing
+    let plan = orchard(app, &[&update[..], &["--dry-run"]].concat())?;
+    // Without knowing the configured checks, the default one could replace them
+    if plan.get("checks").is_none() {
+        return Err("This needs Orchard 2.9 or newer. Run \"orchard self-update\", or \"composer global update williamug/orchard\".".to_string());
+    }
+    let project = plan["projects"].get(0).ok_or("Orchard did not find the project.")?;
+    if project["reason"].as_str() != Some("DRY_RUN") {
+        return Err(explain(project));
+    }
+
+    let mut checks = strings(&plan["checks"]);
+    let add_check = checks.is_empty() && Path::new(path).join("tests").is_dir();
+    if add_check {
+        checks.push(DEFAULT_CHECK.to_string());
+    }
+    let (title, message) = confirmation(name, &strings(&project["packages"]), &checks, project["base"].as_str());
+    let confirmed = app
+        .dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom("Update".to_string(), "Cancel".to_string()))
+        .blocking_show();
+    if !confirmed {
+        return Ok(None);
+    }
+
+    let mut arguments = update.to_vec();
+    if add_check {
+        arguments.extend(["--check", DEFAULT_CHECK]);
+    }
+    let result = orchard(app, &arguments)?;
+    let project = result["projects"].get(0).ok_or("Orchard did not report on the project.")?;
+    match (project["status"].as_str(), project["pull_request"].as_str()) {
+        (Some("success"), Some(url)) => {
+            Ok(Some(PullRequest { url: url.to_string(), warning: project["warning"].as_str().map(String::from) }))
+        }
+        _ => Err(explain(project)),
+    }
+}
+
+fn strings(json: &Value) -> Vec<String> {
+    json.as_array().map(|items| items.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+}
+
+/// The question asked before an update: what will happen, and what won't.
+fn confirmation(name: &str, packages: &[String], checks: &[String], base: Option<&str>) -> (String, String) {
+    let what = match packages.len() {
+        0 => "the vulnerable packages".to_string(),
+        1..=4 => packages.join(", "),
+        n => format!("{n} vulnerable packages"),
+    };
+    let tests = if checks.is_empty() {
+        "No tests will run: none are configured, and the project has no tests folder. ".to_string()
+    } else {
+        format!("Then it runs {}. If that fails, nothing is committed. Otherwise it ", checks.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(" and "))
+    };
+    let open = if checks.is_empty() { "It then " } else { "" };
+    let into = base.map(|b| format!(" into {b}")).unwrap_or_default();
+
+    (
+        format!("Fix vulnerabilities in {name}?"),
+        format!(
+            "Orchard will update {what} in a separate copy of the project, on a new branch. Your folder and the branch it is on stay exactly as they are.\n\n\
+             {tests}{open}pushes the new branch and opens a pull request{into} for you to review. Orchard never merges it."
+        ),
+    )
+}
+
+/// Why Orchard skipped a project, or why its update failed, in words for the menu's user.
+fn explain(project: &Value) -> String {
+    let reason = project["reason"].as_str().unwrap_or_default();
+    // Updated, but composer.json allows no version with a fix
+    if project["status"].as_str() == Some("success") && project["changes"].as_array().is_some_and(Vec::is_empty) {
+        let warning = project["warning"].as_str().map(|w| format!("\n\n{w}")).unwrap_or_default();
+        return format!(
+            "The versions that composer.json allows have no fix, so there was nothing to change and no pull request was opened. \
+             Fixing it needs a newer version there, for which \"orchard upgrade\" can help.{warning}"
+        );
+    }
+
+    let error = project["error"].as_str().map(|e| truncate(e.trim(), 300)).filter(|e| !e.is_empty());
+    let text = match reason {
+        "UNPUSHED_BASE" => "Its current branch isn't on GitHub, so a pull request has nothing to go into. Push the branch, then try again.".to_string(),
+        "BRANCH_EXISTS" => "A branch with the name Orchard uses for today's update already exists, and Orchard didn't create it, so Orchard leaves it alone.".to_string(),
+        "NOT_GIT_REPO" => "It isn't in a git repository.".to_string(),
+        "NOT_VULNERABLE" => "Orchard found no vulnerable Composer packages to update. They may be fixed already: check again. npm packages are included only when \"npm\" is on in ~/.orchard.json.".to_string(),
+        "AUDIT_FAILED" => "Orchard couldn't check its packages for vulnerabilities. Is the network available?".to_string(),
+        "BRANCH_FAILED" => "Git couldn't create the separate copy for the update. Often this is the network.".to_string(),
+        r if r.starts_with("Check failed") => format!("{r}. The update was not committed or pushed, and the project is as it was."),
+        "" => "Orchard did not say why.".to_string(),
+        r => format!("{r}."),
+    };
+    match error {
+        Some(error) if !reason.starts_with("Check failed") => format!("{text}\n\n{error}"),
+        _ => text,
+    }
 }
 
 fn debug(state: &View, health: Health, start_at_login: bool) {
@@ -875,6 +1062,8 @@ mod tests {
             projects,
             checked: Some(SystemTime::now()),
             notifications: true,
+            updating: None,
+            pull_requests: BTreeMap::new(),
         };
         let projects = parse_problems(&check_output());
 
@@ -905,4 +1094,35 @@ mod tests {
         assert_eq!(ago(SystemTime::now()), "just now");
         assert_eq!(ago(SystemTime::now() - Duration::from_secs(3 * 3600)), "3 hours ago");
     }
+
+    #[test]
+    fn confirmation_says_what_runs_and_what_stays() {
+        let packages = vec!["laravel/framework".to_string(), "guzzlehttp/guzzle".to_string()];
+        let (title, message) = confirmation("billing-api", &packages, &["php artisan test".to_string()], Some("main"));
+        assert_eq!(title, "Fix vulnerabilities in billing-api?");
+        assert!(message.starts_with("Orchard will update laravel/framework, guzzlehttp/guzzle in a separate copy"));
+        assert!(message.contains("Then it runs \"php artisan test\". If that fails, nothing is committed. Otherwise it pushes"));
+        assert!(message.contains("opens a pull request into main for you to review. Orchard never merges it."));
+
+        let many: Vec<String> = (0..5).map(|i| format!("p/{i}")).collect();
+        let (_, message) = confirmation("app", &many, &[], None);
+        assert!(message.contains("update 5 vulnerable packages"));
+        assert!(message.contains("No tests will run: none are configured, and the project has no tests folder. It then pushes"));
+        assert!(message.contains("opens a pull request for you"));
+    }
+
+    #[test]
+    fn explains_skips_and_failures() {
+        let project = |reason: &str, error: Value| serde_json::json!({"reason": reason, "error": error});
+        assert!(explain(&project("UNPUSHED_BASE", Value::Null)).starts_with("Its current branch isn't on GitHub"));
+        assert_eq!(
+            explain(&project("Check failed: php artisan test", serde_json::json!("1 test failed"))),
+            "Check failed: php artisan test. The update was not committed or pushed, and the project is as it was."
+        );
+        let unfixable = serde_json::json!({"status": "success", "reason": null, "changes": [], "warning": "Still vulnerable: acme/bad", "error": null});
+        assert!(explain(&unfixable).starts_with("The versions that composer.json allows have no fix"));
+        assert!(explain(&unfixable).ends_with("\n\nStill vulnerable: acme/bad"));
+        assert_eq!(explain(&project("Push failed", serde_json::json!("  denied  "))), "Push failed.\n\ndenied");
+    }
+
 }
