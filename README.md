@@ -1,4 +1,4 @@
-# Orchard for the menu bar
+# <img src="docs/logo.svg" width="40" height="40" alt="" align="top"> Orchard for the menu bar
 
 See at a glance which of your Laravel projects need attention, from the menu bar on macOS or the system tray on Windows and Linux.
 
