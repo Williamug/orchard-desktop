@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 24 24" role="img" aria-label="Orchard">
+  <rect width="24" height="24" rx="5.4" fill="#2E7D4F"/>
+  <g transform="translate(12 12) scale(.62) translate(-12 -12)">
+    <path d="M4 20C4 10 10 4 20 4C20 14 14 20 4 20Z" fill="#FFFFFF"/>
+    <path d="M6.5 17.5L15.5 8.5M8.5 15.5V11.5M8.5 15.5H12.5M12 12V8.5M12 12H15.5" fill="none" stroke="#2E7D4F" stroke-width="1.8" stroke-linecap="round"/>
+  </g>
+</svg>
