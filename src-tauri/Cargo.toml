@@ -21,3 +21,4 @@ tauri-plugin-notification = "2.8.1"
 tauri-plugin-autostart = "2.7.0"
 chrono = { version = "0.4.46", default-features = false, features = ["std"] }
 tauri-plugin-dialog = "2.9.0"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls", "json"] }

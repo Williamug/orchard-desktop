@@ -2,6 +2,7 @@
 //! all checking, updating and upgrading stays in Orchard itself.
 
 mod pull_requests;
+mod updates;
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -30,6 +31,9 @@ const DASHBOARD_PORT: u16 = 8484;
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How often to look at the pull requests, which are merged more often than new vulnerabilities are found
 const PULL_REQUESTS_EVERY: Duration = Duration::from_secs(30 * 60);
+const RELEASE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// After failing to ask, often because the network isn't up yet after login
+const RELEASE_RETRY: Duration = Duration::from_secs(60 * 60);
 const TICK: Duration = Duration::from_secs(60);
 const MAX_PROJECTS: usize = 15;
 const MAX_PROBLEMS: usize = 8;
@@ -58,6 +62,11 @@ struct AppState {
     /// Orchard's pull requests that the projects don't have yet
     pull_requests: Vec<PullRequest>,
     pull_requests_read: Option<Instant>,
+    /// A newer version of this app
+    new_version: Option<String>,
+    /// When to look for a new version again
+    look_for_version: Option<Instant>,
+    installing: bool,
 }
 
 /// A copy of what the menu shows. The tray is updated on the main thread, so the state's lock must not be
@@ -71,6 +80,8 @@ struct View {
     notifications: bool,
     updating: Option<String>,
     pull_requests: Vec<PullRequest>,
+    new_version: Option<String>,
+    installing: bool,
 }
 
 impl AppState {
@@ -84,6 +95,8 @@ impl AppState {
             notifications: self.settings.notifications,
             updating: self.updating.clone(),
             pull_requests: self.pull_requests.clone(),
+            new_version: self.new_version.clone(),
+            installing: self.installing,
         }
     }
 }
@@ -226,6 +239,7 @@ pub fn run() {
                 if read.is_none_or(|read| read.elapsed() >= PULL_REQUESTS_EVERY) {
                     read_pull_requests(&handle);
                 }
+                look_for_version(&handle);
                 thread::sleep(TICK);
                 update_status(&handle);
             });
@@ -267,6 +281,10 @@ fn on_menu(app: &AppHandle, id: &str) {
             let autolaunch = app.autolaunch();
             let _ = if autolaunch.is_enabled().unwrap_or(false) { autolaunch.disable() } else { autolaunch.enable() };
             refresh(app);
+        }
+        "update" => {
+            let app = app.clone();
+            thread::spawn(move || install_version(&app));
         }
         "quit" => app.exit(0),
         _ => {
@@ -552,6 +570,62 @@ fn notify(app: &AppHandle, json: &Value) {
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
+/// Once a day, see whether there is a newer version of this app. The menu then offers it.
+fn look_for_version(app: &AppHandle) {
+    let due = app.state::<Mutex<AppState>>().lock().unwrap().look_for_version.is_none_or(|time| Instant::now() >= time);
+    if !due {
+        return;
+    }
+    let latest = updates::latest();
+    {
+        let state = app.state::<Mutex<AppState>>();
+        let mut state = state.lock().unwrap();
+        state.look_for_version = Some(Instant::now() + if latest.is_ok() { RELEASE_EVERY } else { RELEASE_RETRY });
+        let Ok(latest) = latest else { return };
+        let newer = updates::is_newer(&latest, &app.package_info().version.to_string()).then_some(latest);
+        if state.new_version == newer {
+            return;
+        }
+        state.new_version = newer;
+    }
+    refresh(app);
+}
+
+/// Replace this app with its latest version, or show where to download it if Orchard didn't install this copy.
+fn install_version(app: &AppHandle) {
+    if !updates::can_install() {
+        let _ = app.opener().open_url(updates::RELEASE_PAGE, None::<&str>);
+        return;
+    }
+    let (orchard, path) = {
+        let state = app.state::<Mutex<AppState>>();
+        let mut state = state.lock().unwrap();
+        let Some(orchard) = state.orchard.clone() else { return };
+        // The installer quits this app, which must not happen in the middle of a project's update
+        if state.installing || state.updating.is_some() {
+            return;
+        }
+        state.installing = true;
+        (orchard, state.path.clone())
+    };
+    refresh(app);
+
+    let log = app.path().app_log_dir().unwrap_or_else(|_| std::env::temp_dir()).join("update.log");
+    let result = updates::install(&orchard, &path, &log);
+
+    // Still here, so this copy was not replaced while it ran
+    app.state::<Mutex<AppState>>().lock().unwrap().installing = false;
+    refresh(app);
+    let (title, message) = match result {
+        Ok(()) => ("Orchard is up to date", "The latest version is installed. Quit Orchard and open it again to use it.".to_string()),
+        Err(error) => (
+            "Orchard was not updated",
+            format!("{}\n\nYou can try \"orchard menubar install\" in a terminal. It needs Orchard 2.8 or newer.", truncate(&error, 300)),
+        ),
+    };
+    app.dialog().message(message).title(title).kind(MessageDialogKind::Info).blocking_show();
+}
+
 fn home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
@@ -677,7 +751,7 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
             };
             let id = format!("fix:{}", project.path);
             // Not while checking either: the check reads the projects that the update changes
-            let enabled = state.updating.is_none() && !state.checking;
+            let enabled = state.updating.is_none() && !state.checking && !state.installing;
             entries.push(Box::new(MenuItem::with_id(app, id, label, enabled, None::<&str>)?));
         }
         entries.push(Box::new(action(&format!("open:{}", project.path), "Open in dashboard")?));
@@ -709,9 +783,17 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
     items.push(Box::new(CheckMenuItem::with_id(app, "notifications", "Notify me about new problems", true, state.notifications, None::<&str>)?));
     items.push(Box::new(CheckMenuItem::with_id(app, "login", "Start at login", true, start_at_login, None::<&str>)?));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    if let Some(version) = &state.new_version {
+        let enabled = !state.installing && state.updating.is_none();
+        items.push(Box::new(MenuItem::with_id(app, "update", update_label(version, state.installing), enabled, None::<&str>)?));
+    }
     items.push(Box::new(action("quit", "Quit Orchard")?));
 
     Ok((menu(&items)?, Some(status_item)))
+}
+
+fn update_label(version: &str, installing: bool) -> String {
+    if installing { format!("Installing Orchard {version}…") } else { format!("Update to Orchard {version}") }
 }
 
 /// "billing-api #12 — checks passed"
@@ -729,7 +811,7 @@ fn fix(app: &AppHandle, path: &str) {
     {
         let state = app.state::<Mutex<AppState>>();
         let mut state = state.lock().unwrap();
-        if state.updating.is_some() || state.checking {
+        if state.updating.is_some() || state.checking || state.installing {
             return;
         }
         state.updating = Some(name.clone());
@@ -904,6 +986,9 @@ fn debug(state: &View, health: Health, start_at_login: bool) {
     }
     for pull_request in &state.pull_requests {
         eprintln!("[menu]   pull request: {}", pull_request_label(pull_request));
+    }
+    if let Some(version) = &state.new_version {
+        eprintln!("[menu]   {}", update_label(version, state.installing));
     }
 }
 
@@ -1130,6 +1215,8 @@ mod tests {
             notifications: true,
             updating: None,
             pull_requests: Vec::new(),
+            new_version: None,
+            installing: false,
         };
         let projects = parse_problems(&check_output());
 
