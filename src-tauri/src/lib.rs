@@ -281,7 +281,7 @@ fn orchard(app: &AppHandle, arguments: &[&str]) -> Result<Value, String> {
         let state = state.lock().unwrap();
         (state.orchard.clone().ok_or("The orchard command was not found")?, state.path.clone())
     };
-    let output = Command::new(orchard)
+    let output = command(&orchard)
         .args(arguments)
         .args(["--json", "--no-interaction"])
         .env("PATH", path)
@@ -349,7 +349,11 @@ fn check(app: &AppHandle) {
 
 /// Show a check's result, from `orchard check --json` or `orchard check --last --json`.
 fn apply(app: &AppHandle, json: &Value) {
-    let projects = json["problems"]
+    set_projects(app, parse_problems(json), parse_checked_at(json));
+}
+
+fn parse_problems(json: &Value) -> Vec<ProjectProblems> {
+    json["problems"]
         .as_array()
         .map(|projects| {
             projects
@@ -377,18 +381,23 @@ fn apply(app: &AppHandle, json: &Value) {
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    let checked = json["checked_at"]
+        .unwrap_or_default()
+}
+
+fn parse_checked_at(json: &Value) -> Option<SystemTime> {
+    json["checked_at"]
         .as_str()
         .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
-        .map(|time| SystemTime::UNIX_EPOCH + Duration::from_secs(time.timestamp().max(0) as u64));
+        .map(|time| SystemTime::UNIX_EPOCH + Duration::from_secs(time.timestamp().max(0) as u64))
+}
 
-    set_projects(app, projects, checked);
+/// Most severe first, then most problems
+fn sort_projects(projects: &mut [ProjectProblems]) {
+    projects.sort_by(|a, b| a.worst().cmp(&b.worst()).then(b.problems.len().cmp(&a.problems.len())).then(a.name.cmp(&b.name)));
 }
 
 fn set_projects(app: &AppHandle, mut projects: Vec<ProjectProblems>, checked: Option<SystemTime>) {
-    // Most severe first, then most problems
-    projects.sort_by(|a, b| a.worst().cmp(&b.worst()).then(b.problems.len().cmp(&a.problems.len())).then(a.name.cmp(&b.name)));
+    sort_projects(&mut projects);
 
     let state = app.state::<Mutex<AppState>>();
     let mut state = state.lock().unwrap();
@@ -689,7 +698,7 @@ fn open_dashboard(app: &AppHandle, project: Option<String>) {
                 let state = app.state::<Mutex<AppState>>();
                 let mut state = state.lock().unwrap();
                 match state.orchard.clone() {
-                    Some(orchard) => Command::new(orchard)
+                    Some(orchard) => command(&orchard)
                         .args(["serve", "--port", &DASHBOARD_PORT.to_string(), "--no-interaction"])
                         .env("PATH", &state.path)
                         .stdin(Stdio::null())
@@ -724,6 +733,19 @@ fn encode(text: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+/// A command that, on Windows, opens no console window: the app has none, so each run would flash one.
+fn command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 /// The PATH of a terminal. On macOS and Linux, apps started from the Dock or a menu get a short one,
@@ -776,6 +798,10 @@ fn find_orchard(path: &str) -> Option<PathBuf> {
         folders.push(home.join(".composer/vendor/bin"));
         folders.push(home.join(".config/composer/vendor/bin"));
     }
+    // "composer global require" on Windows
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        folders.push(PathBuf::from(app_data).join("Composer").join("vendor").join("bin"));
+    }
 
     folders.iter().flat_map(|folder| names.iter().map(move |name| folder.join(name))).find(|file| is_executable(file))
 }
@@ -789,5 +815,94 @@ fn is_executable(file: &Path) -> bool {
     #[cfg(not(unix))]
     {
         file.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn check_output() -> Value {
+        json!({
+            "format": 1,
+            "checked_at": "2026-12-16T04:47:56+00:00",
+            "problems": [
+                {"name": "api", "path": "/sites/api", "severity": "high", "problems": [
+                    {"type": "vulnerability", "text": "medium vulnerability in laravel/framework", "severity": "medium", "manager": "composer", "package": "laravel/framework"},
+                    {"type": "vulnerability", "text": "high vulnerability in laravel/framework", "severity": "high", "manager": "composer", "package": "laravel/framework"},
+                    {"type": "vulnerability", "text": "low vulnerability in vite", "severity": "low", "manager": "npm", "package": "vite"},
+                    {"type": "support", "text": "PHP 8.2: security fixes only, until 31 Dec 2026", "severity": null, "manager": null, "package": null}
+                ]},
+                {"name": "blog", "path": "/sites/blog", "severity": null, "problems": [
+                    {"type": "support", "text": "Laravel 10: no security fixes since 4 Feb 2025", "severity": null, "manager": null, "package": null}
+                ]},
+                {"name": "shop", "path": "/sites/shop", "severity": "critical", "problems": [
+                    {"type": "vulnerability", "text": "critical vulnerability in guzzlehttp/guzzle", "severity": "critical", "manager": "composer", "package": "guzzlehttp/guzzle"}
+                ]}
+            ]
+        })
+    }
+
+    #[test]
+    fn groups_vulnerabilities_by_package_most_severe_first() {
+        let projects = parse_problems(&check_output());
+        let api = &projects[0];
+
+        assert_eq!(api.name, "api");
+        assert_eq!(
+            api.problems.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(),
+            vec!["laravel/framework — 1 high, 1 medium", "vite (npm) — 1 low", "PHP 8.2: security fixes only, until 31 Dec 2026"],
+        );
+        assert_eq!(api.summary(), "1 high, 1 medium, 1 low");
+    }
+
+    #[test]
+    fn sorts_projects_by_their_worst_problem() {
+        let mut projects = parse_problems(&check_output());
+        sort_projects(&mut projects);
+
+        assert_eq!(projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["shop", "api", "blog"]);
+        assert_eq!(projects[2].summary(), "Laravel 10: no security fixes since 4 Feb 2025");
+    }
+
+    #[test]
+    fn health_follows_the_worst_problem() {
+        let view = |projects: Vec<ProjectProblems>| View {
+            has_orchard: true,
+            checking: false,
+            last_error: None,
+            projects,
+            checked: Some(SystemTime::now()),
+            notifications: true,
+        };
+        let projects = parse_problems(&check_output());
+
+        assert!(health(&view(projects.clone())) == Health::Problem);
+        assert!(health(&view(projects.into_iter().filter(|p| p.name == "blog").collect())) == Health::Warning);
+        assert!(health(&view(vec![])) == Health::Ok);
+        assert!(health(&View { checking: true, ..view(vec![]) }) == Health::Unknown);
+        assert!(health(&View { has_orchard: false, ..view(vec![]) }) == Health::Unknown);
+    }
+
+    #[test]
+    fn reads_the_check_time() {
+        let checked = parse_checked_at(&check_output()).unwrap();
+        assert_eq!(checked.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), 1_797_396_476);
+        assert!(parse_checked_at(&json!({"checked_at": null})).is_none());
+    }
+
+    #[test]
+    fn encodes_paths_as_the_dashboard_does() {
+        assert_eq!(encode("/Users/me/sites/my app"), "%2FUsers%2Fme%2Fsites%2Fmy%20app");
+        assert_eq!(encode(r"C:\sites\shop"), "C%3A%5Csites%5Cshop");
+    }
+
+    #[test]
+    fn short_texts() {
+        assert_eq!(truncate("laravel/framework", 30), "laravel/framework");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(ago(SystemTime::now()), "just now");
+        assert_eq!(ago(SystemTime::now() - Duration::from_secs(3 * 3600)), "3 hours ago");
     }
 }

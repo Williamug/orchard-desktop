@@ -20,7 +20,12 @@ From the menu:
 
 The app works with Orchard 2.6 and later. From Orchard 2.7, it reads the results through `orchard check --json`.
 
-**Status: prototype.** macOS only for now.
+**Status: early.** Made and used on macOS. Windows and Linux builds are made for every change, but not tested by hand yet.
+
+- **Windows**: Windows hides new tray icons behind the ^ arrow. Drag the leaf next to the clock to keep it in view. `orchard.bat` must be on your PATH, [as Orchard's installation guide describes](https://github.com/Williamug/orchard/blob/main/docs/installation.md#windows).
+- **Linux**: the leaf appears on KDE, Cinnamon, XFCE and Ubuntu's desktop. Plain GNOME, as on Fedora, needs the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/).
+
+The builds aren't signed, so the first time, macOS and Windows warn that they can't check the app. On macOS, open it once, then choose "Open Anyway" in System Settings › Privacy & Security. On Windows, choose More info › Run anyway.
 
 ## Building
 
@@ -32,6 +37,8 @@ npm run dev                         # Run it
 npx tauri build --bundles app       # Build Orchard.app
 ```
 
-`ORCHARD_DESKTOP_DEBUG=1` prints the menu's contents to the terminal.
+`ORCHARD_DESKTOP_DEBUG=1` prints the menu's contents to the terminal. `cargo test` and `cargo clippy` run in `src-tauri`.
+
+Every pull request is built for macOS (Apple Silicon and Intel), Windows and Linux. The installers are attached to its run under Actions: a `.dmg`, a Windows installer (`.exe` or `.msi`), and a `.deb` or AppImage. On Linux, building needs WebKitGTK and AppIndicator: see the workflow for the packages.
 
 The tray icons are drawn by `scripts/icons.py` (needs Pillow). After changing `src-tauri/icons/app-icon.png`, run `npm run icons`.
