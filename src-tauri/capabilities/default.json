@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The app has no web content yet, so it grants nothing",
+  "windows": [],
+  "permissions": []
+}
