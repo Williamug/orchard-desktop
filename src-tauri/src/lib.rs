@@ -1,6 +1,7 @@
 //! Orchard in the menu bar. The app runs the `orchard` command and shows what it found:
 //! all checking, updating and upgrading stays in Orchard itself.
 
+mod editors;
 mod pull_requests;
 mod settings;
 mod updates;
@@ -26,6 +27,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
+use editors::Editor;
 use pull_requests::{PullRequest, State};
 use settings::{Settings, INTERVALS};
 
@@ -36,6 +38,10 @@ const PULL_REQUESTS_EVERY: Duration = Duration::from_secs(30 * 60);
 const RELEASE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// After failing to ask, often because the network isn't up yet after login
 const RELEASE_RETRY: Duration = Duration::from_secs(60 * 60);
+/// Before a weekly summary, a check older than this is repeated
+const SUMMARY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Named in the weekly summary
+const SUMMARY_PROJECTS: usize = 3;
 const TICK: Duration = Duration::from_secs(60);
 const MAX_PROJECTS: usize = 15;
 const MAX_PROBLEMS: usize = 8;
@@ -71,6 +77,7 @@ struct AppState {
     /// When to look for a new version again
     look_for_version: Option<Instant>,
     installing: bool,
+    editors: Vec<Editor>,
 }
 
 /// A copy of what the menu shows. The tray is updated on the main thread, so the state's lock must not be
@@ -86,6 +93,7 @@ struct View {
     pull_requests: Vec<PullRequest>,
     new_version: Option<String>,
     installing: bool,
+    editors: Vec<Editor>,
 }
 
 impl AppState {
@@ -101,6 +109,7 @@ impl AppState {
             pull_requests: self.pull_requests.clone(),
             new_version: self.new_version.clone(),
             installing: self.installing,
+            editors: self.editors.clone(),
         }
     }
 }
@@ -206,6 +215,7 @@ pub fn run() {
                 state.settings = Settings::load(&handle);
                 state.path = terminal_path();
                 state.orchard = find_orchard(&state.path);
+                state.editors = editors::find(&state.path, home().as_deref());
             }
             load_last(&handle);
 
@@ -236,6 +246,7 @@ pub fn run() {
                 if read.is_none_or(|read| read.elapsed() >= PULL_REQUESTS_EVERY) {
                     read_pull_requests(&handle);
                 }
+                show_summary_when_due(&handle);
                 look_for_version(&handle);
                 thread::sleep(TICK);
                 update_status(&handle);
@@ -270,6 +281,7 @@ fn on_menu(app: &AppHandle, id: &str) {
             // Turned off, rather than postponed
             settings.end_snooze();
         }),
+        "summary" => change_settings(app, |settings| settings.toggle_summary(Local::now())),
         "snooze:day" => change_settings(app, |settings| settings.snooze(Local::now(), 1)),
         "snooze:week" => change_settings(app, |settings| settings.snooze(Local::now(), 7)),
         "snooze:end" => end_snooze(app),
@@ -294,6 +306,11 @@ fn on_menu(app: &AppHandle, id: &str) {
                 let _ = app.opener().open_url(url, None::<&str>);
             } else if let Some(hours) = id.strip_prefix("every:").and_then(|hours| hours.parse().ok()) {
                 change_settings(app, |settings| settings.check_hours = hours);
+            } else if let Some(name) = id.strip_prefix("editor:") {
+                change_settings(app, |settings| settings.editor = Some(name.to_string()));
+            } else if let Some(project) = id.strip_prefix("edit:") {
+                let (app, project) = (app.clone(), project.to_string());
+                thread::spawn(move || edit(&app, &project));
             } else if let Some(path) = id.strip_prefix("reveal:") {
                 let _ = app.opener().reveal_item_in_dir(path);
             }
@@ -616,6 +633,64 @@ fn missed_notification(names: &[String]) -> Option<(String, String)> {
     Some((title, format!("Found while notifications were snoozed: {shown}{more}")))
 }
 
+/// On Monday morning, if chosen: how the projects are doing, whether or not something changed.
+fn show_summary_when_due(app: &AppHandle) {
+    let (due, age) = {
+        let state = app.state::<Mutex<AppState>>();
+        let state = state.lock().unwrap();
+        (state.orchard.is_some() && state.settings.summary_due(Local::now()), state.checked.and_then(|t| t.elapsed().ok()))
+    };
+    if !due {
+        return;
+    }
+    if age.is_none_or(|age| age >= SUMMARY_AGE) {
+        check(app);
+    }
+    let view = app.state::<Mutex<AppState>>().lock().unwrap().view();
+    // Nothing to tell if it never worked
+    if view.checked.is_some() {
+        let _ = app.notification().builder().title("Orchard: your week").body(summary(&view.projects, &view.pull_requests)).show();
+    }
+    change_settings(app, |settings| settings.last_summary = Some(Local::now().timestamp()));
+}
+
+/// "5 projects need attention, 4 with known vulnerabilities. Start with shop, api, blog. 2 pull requests are waiting."
+fn summary(projects: &[ProjectProblems], pull_requests: &[PullRequest]) -> String {
+    let mut text = match projects.len() {
+        0 => "No known problems in your projects.".to_string(),
+        1 => "1 project needs attention".to_string(),
+        n => format!("{n} projects need attention"),
+    };
+    if !projects.is_empty() {
+        match projects.iter().filter(|p| !p.vulnerabilities.is_empty()).count() {
+            0 => text.push('.'),
+            n => text.push_str(&format!(", {n} with known vulnerabilities.")),
+        }
+        // Most severe first
+        let names: Vec<&str> = projects.iter().take(SUMMARY_PROJECTS).map(|p| p.name.as_str()).collect();
+        text.push_str(&format!(" Start with {}.", names.join(", ")));
+    }
+    match pull_requests.iter().filter(|p| p.state != State::Merged).count() {
+        0 => {}
+        1 => text.push_str(" 1 pull request is waiting."),
+        n => text.push_str(&format!(" {n} pull requests are waiting.")),
+    }
+    text
+}
+
+/// Open a project in the chosen editor.
+fn edit(app: &AppHandle, project: &str) {
+    let (editor, path) = {
+        let state = app.state::<Mutex<AppState>>();
+        let state = state.lock().unwrap();
+        (editors::preferred(&state.editors, state.settings.editor.as_deref()).cloned(), state.path.clone())
+    };
+    let Some(editor) = editor else { return };
+    if !editor.open(project, &path) {
+        app.dialog().message(format!("{} could not open {project}.", editor.name)).title("Orchard").kind(MessageDialogKind::Warning).blocking_show();
+    }
+}
+
 /// Once a day, see whether there is a newer version of this app. The menu then offers it.
 fn look_for_version(app: &AppHandle) {
     let due = app.state::<Mutex<AppState>>().lock().unwrap().look_for_version.is_none_or(|time| Instant::now() >= time);
@@ -801,6 +876,9 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
             entries.push(Box::new(MenuItem::with_id(app, id, label, enabled, None::<&str>)?));
         }
         entries.push(Box::new(action(&format!("open:{}", project.path), "Open in dashboard")?));
+        if let Some(editor) = editors::preferred(&state.editors, state.settings.editor.as_deref()) {
+            entries.push(Box::new(action(&format!("edit:{}", project.path), &format!("Open in {}", editor.name))?));
+        }
         entries.push(Box::new(action(&format!("reveal:{}", project.path), reveal_label())?));
 
         let refs: Vec<&dyn IsMenuItem<Wry>> = entries.iter().map(|i| i.as_ref()).collect();
@@ -828,6 +906,9 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
     items.push(Box::new(notifications_menu(app, &state.settings)?));
     items.push(Box::new(interval_menu(app, &state.settings)?));
+    if state.editors.len() > 1 {
+        items.push(Box::new(editor_menu(app, state)?));
+    }
     items.push(Box::new(CheckMenuItem::with_id(app, "login", "Start at login", true, start_at_login, None::<&str>)?));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
     if let Some(version) = &state.new_version {
@@ -842,6 +923,7 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
 fn notifications_menu(app: &AppHandle, settings: &Settings) -> tauri::Result<Submenu<Wry>> {
     let menu = Submenu::new(app, if settings.snoozed_until.is_some() { "Notifications (snoozed)" } else { "Notifications" }, true)?;
     menu.append(&CheckMenuItem::with_id(app, "notifications", "Notify me about new problems", true, settings.notifications, None::<&str>)?)?;
+    menu.append(&CheckMenuItem::with_id(app, "summary", "Weekly summary on Mondays", settings.notifications, settings.weekly_summary, None::<&str>)?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     if let Some(label) = settings.snooze_label() {
         menu.append(&MenuItem::new(app, label, false, None::<&str>)?)?;
@@ -857,6 +939,16 @@ fn interval_menu(app: &AppHandle, settings: &Settings) -> tauri::Result<Submenu<
     let menu = Submenu::new(app, "Check projects", true)?;
     for (hours, label) in INTERVALS {
         menu.append(&CheckMenuItem::with_id(app, format!("every:{hours}"), label, true, settings.check_hours == hours, None::<&str>)?)?;
+    }
+    Ok(menu)
+}
+
+fn editor_menu(app: &AppHandle, state: &View) -> tauri::Result<Submenu<Wry>> {
+    let menu = Submenu::new(app, "Open projects in", true)?;
+    let current = editors::preferred(&state.editors, state.settings.editor.as_deref()).map(|editor| editor.name);
+    for editor in &state.editors {
+        let chosen = Some(editor.name) == current;
+        menu.append(&CheckMenuItem::with_id(app, format!("editor:{}", editor.name), editor.name, true, chosen, None::<&str>)?)?;
     }
     Ok(menu)
 }
@@ -1034,7 +1126,7 @@ fn explain(project: &Value) -> String {
 
 fn debug(state: &View, health: Health, start_at_login: bool) {
     eprintln!(
-        "[menu] icon={} orchard={:?} status={:?} projects={} notifications={} snoozed={:?} every={}h login={}",
+        "[menu] icon={} orchard={:?} status={:?} projects={} notifications={} snoozed={:?} every={}h editors={:?} login={}",
         match health {
             Health::Ok => "ok",
             Health::Warning => "warning",
@@ -1047,6 +1139,7 @@ fn debug(state: &View, health: Health, start_at_login: bool) {
         state.settings.notifications,
         state.settings.snooze_label(),
         state.settings.check_hours,
+        state.editors.iter().map(|e| e.name).collect::<Vec<_>>(),
         start_at_login,
     );
     for project in state.projects.iter().take(MAX_PROJECTS) {
@@ -1288,6 +1381,7 @@ mod tests {
             pull_requests: Vec::new(),
             new_version: None,
             installing: false,
+            editors: Vec::new(),
         };
         let projects = parse_problems(&check_output());
 
@@ -1311,6 +1405,20 @@ mod tests {
             "Orchard: new problems in 6 projects".to_string(),
             "Found while notifications were snoozed: app-1, app-2, app-3, app-4 and 2 more".to_string(),
         ));
+    }
+
+    #[test]
+    fn summarizes_the_week() {
+        let mut projects = parse_problems(&check_output());
+        sort_projects(&mut projects);
+        let pull_request = |state| PullRequest { project: "shop".into(), path: "/sites/shop".into(), url: "https://x/1".into(), is_update: true, state };
+
+        assert_eq!(summary(&[], &[]), "No known problems in your projects.");
+        assert_eq!(
+            summary(&projects, &[pull_request(State::Unknown), pull_request(State::Merged)]),
+            "3 projects need attention, 2 with known vulnerabilities. Start with shop, api, blog. 1 pull request is waiting."
+        );
+        assert_eq!(summary(&projects[2..], &[]), "1 project needs attention. Start with blog.");
     }
 
     #[test]
