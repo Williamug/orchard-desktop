@@ -1,6 +1,6 @@
 [package]
 name = "orchard-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "Orchard in your menu bar"
 license = "MIT"
 edition = "2021"

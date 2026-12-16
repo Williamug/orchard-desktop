@@ -1,7 +1,7 @@
 {
   "name": "orchard-desktop",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Orchard in your menu bar: see at a glance which Laravel projects need attention.",
   "license": "MIT",
   "scripts": {
