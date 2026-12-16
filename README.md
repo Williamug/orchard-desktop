@@ -11,6 +11,8 @@ The app is a small companion to the [`orchard`](https://github.com/Williamug/orc
 
 All checking, updating and upgrading stays in Orchard itself.
 
+<img src="docs/menu.png" width="803" alt="Orchard's red leaf in the menu bar, and its menu with eight example projects and their vulnerabilities. The menu of acme-store lists its vulnerable packages and a pull request whose checks passed">
+
 From the menu:
 
 - Each project with problems, most severe first, with its vulnerable packages. Open it in Orchard's dashboard or in your editor (PhpStorm, VS Code, Cursor, Zed, Sublime Text or VSCodium), or show its folder.
