@@ -15,11 +15,12 @@ From the menu:
 
 - Each project with problems, most severe first, with its vulnerable packages. Open it in Orchard's dashboard, or show its folder.
 - **Fix vulnerabilities in a pull request…**, for each vulnerable project. See [below](#fixing-vulnerabilities).
+- **Orchard's pull requests**: the ones it opened that a project doesn't have yet, with the state of their checks. One that is merged stays listed until you pull it.
 - **Check now** and **Open dashboard**. The dashboard is `orchard serve` on port 8484: the app uses one that is already running, or starts one.
 - **Notify me about new problems**: a notification when a check finds something new, as `orchard check` sends. Click it to open the dashboard.
 - **Start at login**.
 
-The app works with Orchard 2.6 and later. From Orchard 2.7, it reads the results through `orchard check --json`.
+The app works with Orchard 2.6 and later. From Orchard 2.7, it reads the results through `orchard check --json`. The pull requests need the [GitHub CLI](https://cli.github.com), signed in, to show their state. The app looks at them every half hour, and after each check.
 
 ## Fixing vulnerabilities
 
