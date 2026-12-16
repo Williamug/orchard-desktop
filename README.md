@@ -11,6 +11,15 @@ The app is a small companion to the [`orchard`](https://github.com/Williamug/orc
 
 All checking, updating and upgrading stays in Orchard itself.
 
+From the menu:
+
+- Each project with problems, most severe first, with its vulnerable packages. Open it in Orchard's dashboard, or show its folder.
+- **Check now** and **Open dashboard**. The dashboard is `orchard serve` on port 8484: the app uses one that is already running, or starts one.
+- **Notify me about new problems**: a notification when a check finds something new, as `orchard check` sends. Click it to open the dashboard.
+- **Start at login**.
+
+The app works with Orchard 2.6 and later. From Orchard 2.7, it reads the results through `orchard check --json`.
+
 **Status: prototype.** macOS only for now.
 
 ## Building
