@@ -15,6 +15,7 @@ From the menu:
 
 - Each project with problems, most severe first, with its vulnerable packages. Open it in Orchard's dashboard or in your editor (PhpStorm, VS Code, Cursor, Zed, Sublime Text or VSCodium), or show its folder.
 - **Fix vulnerabilities in a pull request…**, for each vulnerable project. See [below](#fixing-vulnerabilities).
+- **Fix all projects in pull requests…**, when more than one needs it. It asks once, naming every project, then fixes them one after the other, each in its own pull request. A project that fails stays as it was, and the others go on. "Stop after this project" ends it early.
 - **Orchard's pull requests**: the ones it opened that a project doesn't have yet, with the state of their checks. One that is merged stays listed until you pull it.
 - **Check now** and **Open dashboard**. The dashboard is `orchard serve` on port 8484: the app uses one that is already running, or starts one.
 - **Notifications**: one when a check finds something new, as `orchard check` sends. Click it to open the dashboard. **Snooze until tomorrow** or **for a week** postpones them until 9:00 that morning. The leaf still changes, and what was found meanwhile is announced when the snooze ends. **Weekly summary on Mondays**, off at first, tells how many projects need attention and which to start with.
