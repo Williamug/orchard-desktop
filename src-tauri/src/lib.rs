@@ -2,6 +2,7 @@
 //! all checking, updating and upgrading stays in Orchard itself.
 
 mod pull_requests;
+mod settings;
 mod updates;
 
 use std::collections::BTreeMap;
@@ -13,7 +14,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::{Deserialize, Serialize};
+use chrono::Local;
+use serde::Deserialize;
 use serde_json::Value;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -25,10 +27,10 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 use pull_requests::{PullRequest, State};
+use settings::{Settings, INTERVALS};
 
 const TRAY_ID: &str = "orchard";
 const DASHBOARD_PORT: u16 = 8484;
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How often to look at the pull requests, which are merged more often than new vulnerabilities are found
 const PULL_REQUESTS_EVERY: Duration = Duration::from_secs(30 * 60);
 const RELEASE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -38,6 +40,8 @@ const TICK: Duration = Duration::from_secs(60);
 const MAX_PROJECTS: usize = 15;
 const MAX_PROBLEMS: usize = 8;
 const NOTIFIED_PROJECTS: usize = 2;
+/// Named after a snooze
+const MISSED_PROJECTS: usize = 4;
 const INSTALL_URL: &str = "https://github.com/Williamug/orchard/blob/main/docs/installation.md";
 const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "unknown"];
 /// Run when no checks are configured and the project has a tests folder
@@ -77,7 +81,7 @@ struct View {
     last_error: Option<String>,
     projects: Vec<ProjectProblems>,
     checked: Option<SystemTime>,
-    notifications: bool,
+    settings: Settings,
     updating: Option<String>,
     pull_requests: Vec<PullRequest>,
     new_version: Option<String>,
@@ -92,24 +96,12 @@ impl AppState {
             last_error: self.last_error.clone(),
             projects: self.projects.clone(),
             checked: self.checked,
-            notifications: self.settings.notifications,
+            settings: self.settings.clone(),
             updating: self.updating.clone(),
             pull_requests: self.pull_requests.clone(),
             new_version: self.new_version.clone(),
             installing: self.installing,
         }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(default)]
-struct Settings {
-    notifications: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings { notifications: true }
     }
 }
 
@@ -211,7 +203,7 @@ pub fn run() {
             {
                 let state = handle.state::<Mutex<AppState>>();
                 let mut state = state.lock().unwrap();
-                state.settings = load_settings(&handle);
+                state.settings = Settings::load(&handle);
                 state.path = terminal_path();
                 state.orchard = find_orchard(&state.path);
             }
@@ -231,8 +223,13 @@ pub fn run() {
 
             // Check when the last check is old, and keep "Checked … ago" up to date
             thread::spawn(move || loop {
-                let age = handle.state::<Mutex<AppState>>().lock().unwrap().checked.and_then(|t| t.elapsed().ok());
-                if age.is_none_or(|age| age >= CHECK_EVERY) {
+                end_snooze_when_due(&handle);
+                let (age, check_every) = {
+                    let state = handle.state::<Mutex<AppState>>();
+                    let state = state.lock().unwrap();
+                    (state.checked.and_then(|t| t.elapsed().ok()), state.settings.check_every())
+                };
+                if age.is_none_or(|age| age >= check_every) {
                     check(&handle);
                 }
                 let read = handle.state::<Mutex<AppState>>().lock().unwrap().pull_requests_read;
@@ -268,15 +265,14 @@ fn on_menu(app: &AppHandle, id: &str) {
         "install" => {
             let _ = app.opener().open_url(INSTALL_URL, None::<&str>);
         }
-        "notifications" => {
-            {
-                let state = app.state::<Mutex<AppState>>();
-                let mut state = state.lock().unwrap();
-                state.settings.notifications = !state.settings.notifications;
-                save_settings(app, &state.settings);
-            }
-            refresh(app);
-        }
+        "notifications" => change_settings(app, |settings| {
+            settings.notifications = !settings.notifications;
+            // Turned off, rather than postponed
+            settings.end_snooze();
+        }),
+        "snooze:day" => change_settings(app, |settings| settings.snooze(Local::now(), 1)),
+        "snooze:week" => change_settings(app, |settings| settings.snooze(Local::now(), 7)),
+        "snooze:end" => end_snooze(app),
         "login" => {
             let autolaunch = app.autolaunch();
             let _ = if autolaunch.is_enabled().unwrap_or(false) { autolaunch.disable() } else { autolaunch.enable() };
@@ -296,6 +292,8 @@ fn on_menu(app: &AppHandle, id: &str) {
                 thread::spawn(move || fix(&app, &path));
             } else if let Some(url) = id.strip_prefix("pr:") {
                 let _ = app.opener().open_url(url, None::<&str>);
+            } else if let Some(hours) = id.strip_prefix("every:").and_then(|hours| hours.parse().ok()) {
+                change_settings(app, |settings| settings.check_hours = hours);
             } else if let Some(path) = id.strip_prefix("reveal:") {
                 let _ = app.opener().reveal_item_in_dir(path);
             }
@@ -303,22 +301,17 @@ fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
-fn settings_file(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok().map(|dir| dir.join("settings.json"))
-}
-
-fn load_settings(app: &AppHandle) -> Settings {
-    settings_file(app)
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .and_then(|contents| serde_json::from_str(&contents).ok())
-        .unwrap_or_default()
-}
-
-fn save_settings(app: &AppHandle, settings: &Settings) {
-    if let Some(file) = settings_file(app) {
-        let _ = file.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(file, serde_json::to_string_pretty(settings).unwrap_or_default());
-    }
+/// Change the settings, save them and show them in the menu.
+fn change_settings<T>(app: &AppHandle, change: impl FnOnce(&mut Settings) -> T) -> T {
+    let result = {
+        let state = app.state::<Mutex<AppState>>();
+        let mut state = state.lock().unwrap();
+        let result = change(&mut state.settings);
+        state.settings.save(app);
+        result
+    };
+    refresh(app);
+    result
 }
 
 /// Run `orchard` with the terminal's PATH. Returns its JSON output, or why it failed.
@@ -531,8 +524,20 @@ fn load_last_check_file(app: &AppHandle) {
 
 /// Announce what a check found that is new, as `orchard check` itself would.
 fn notify(app: &AppHandle, json: &Value) {
-    if !app.state::<Mutex<AppState>>().lock().unwrap().settings.notifications {
-        return;
+    {
+        let state = app.state::<Mutex<AppState>>();
+        let mut state = state.lock().unwrap();
+        if !state.settings.notifications {
+            return;
+        }
+        if state.settings.snoozed_until.is_some() {
+            let missed = with_new_problems(json);
+            if !missed.is_empty() {
+                state.settings.missed.extend(missed);
+                state.settings.save(app);
+            }
+            return;
+        }
     }
 
     let (title, body) = if json["first_check"].as_bool() == Some(true) {
@@ -568,6 +573,47 @@ fn notify(app: &AppHandle, json: &Value) {
     };
 
     let _ = app.notification().builder().title(title).body(body).show();
+}
+
+/// The projects that a check found new problems in: path and name
+fn with_new_problems(json: &Value) -> Vec<(String, String)> {
+    json["alerts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|alert| Some((alert["path"].as_str()?.to_string(), alert["project"].as_str()?.to_string())))
+        .collect()
+}
+
+fn end_snooze_when_due(app: &AppHandle) {
+    let until = app.state::<Mutex<AppState>>().lock().unwrap().settings.snoozed_until;
+    if until.is_some_and(|until| Local::now().timestamp() >= until) {
+        end_snooze(app);
+    }
+}
+
+/// Announce what was found during the snooze, unless it was solved since.
+fn end_snooze(app: &AppHandle) {
+    let missed = change_settings(app, Settings::end_snooze);
+    let names: Vec<String> = {
+        let state = app.state::<Mutex<AppState>>();
+        let state = state.lock().unwrap();
+        missed.into_iter().filter(|(path, _)| state.projects.iter().any(|p| p.path == *path)).map(|(_, name)| name).collect()
+    };
+    if let Some((title, body)) = missed_notification(&names) {
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
+
+fn missed_notification(names: &[String]) -> Option<(String, String)> {
+    let title = match names.len() {
+        0 => return None,
+        1 => "Orchard: new problems in 1 project".to_string(),
+        n => format!("Orchard: new problems in {n} projects"),
+    };
+    let shown = names.iter().take(MISSED_PROJECTS).cloned().collect::<Vec<_>>().join(", ");
+    let more = if names.len() > MISSED_PROJECTS { format!(" and {} more", names.len() - MISSED_PROJECTS) } else { String::new() };
+    Some((title, format!("Found while notifications were snoozed: {shown}{more}")))
 }
 
 /// Once a day, see whether there is a newer version of this app. The menu then offers it.
@@ -780,7 +826,8 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
     items.push(Box::new(MenuItem::with_id(app, "check", "Check now", !state.checking, None::<&str>)?));
     items.push(Box::new(action("dashboard", "Open dashboard")?));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
-    items.push(Box::new(CheckMenuItem::with_id(app, "notifications", "Notify me about new problems", true, state.notifications, None::<&str>)?));
+    items.push(Box::new(notifications_menu(app, &state.settings)?));
+    items.push(Box::new(interval_menu(app, &state.settings)?));
     items.push(Box::new(CheckMenuItem::with_id(app, "login", "Start at login", true, start_at_login, None::<&str>)?));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
     if let Some(version) = &state.new_version {
@@ -790,6 +837,28 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
     items.push(Box::new(action("quit", "Quit Orchard")?));
 
     Ok((menu(&items)?, Some(status_item)))
+}
+
+fn notifications_menu(app: &AppHandle, settings: &Settings) -> tauri::Result<Submenu<Wry>> {
+    let menu = Submenu::new(app, if settings.snoozed_until.is_some() { "Notifications (snoozed)" } else { "Notifications" }, true)?;
+    menu.append(&CheckMenuItem::with_id(app, "notifications", "Notify me about new problems", true, settings.notifications, None::<&str>)?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    if let Some(label) = settings.snooze_label() {
+        menu.append(&MenuItem::new(app, label, false, None::<&str>)?)?;
+        menu.append(&MenuItem::with_id(app, "snooze:end", "Stop snoozing", true, None::<&str>)?)?;
+    } else {
+        menu.append(&MenuItem::with_id(app, "snooze:day", "Snooze until tomorrow", settings.notifications, None::<&str>)?)?;
+        menu.append(&MenuItem::with_id(app, "snooze:week", "Snooze for a week", settings.notifications, None::<&str>)?)?;
+    }
+    Ok(menu)
+}
+
+fn interval_menu(app: &AppHandle, settings: &Settings) -> tauri::Result<Submenu<Wry>> {
+    let menu = Submenu::new(app, "Check projects", true)?;
+    for (hours, label) in INTERVALS {
+        menu.append(&CheckMenuItem::with_id(app, format!("every:{hours}"), label, true, settings.check_hours == hours, None::<&str>)?)?;
+    }
+    Ok(menu)
 }
 
 fn update_label(version: &str, installing: bool) -> String {
@@ -965,7 +1034,7 @@ fn explain(project: &Value) -> String {
 
 fn debug(state: &View, health: Health, start_at_login: bool) {
     eprintln!(
-        "[menu] icon={} orchard={:?} status={:?} projects={} notifications={} login={}",
+        "[menu] icon={} orchard={:?} status={:?} projects={} notifications={} snoozed={:?} every={}h login={}",
         match health {
             Health::Ok => "ok",
             Health::Warning => "warning",
@@ -975,7 +1044,9 @@ fn debug(state: &View, health: Health, start_at_login: bool) {
         state.has_orchard,
         status(state),
         state.projects.len(),
-        state.notifications,
+        state.settings.notifications,
+        state.settings.snooze_label(),
+        state.settings.check_hours,
         start_at_login,
     );
     for project in state.projects.iter().take(MAX_PROJECTS) {
@@ -1212,7 +1283,7 @@ mod tests {
             last_error: None,
             projects,
             checked: Some(SystemTime::now()),
-            notifications: true,
+            settings: Settings::default(),
             updating: None,
             pull_requests: Vec::new(),
             new_version: None,
@@ -1225,6 +1296,21 @@ mod tests {
         assert!(health(&view(vec![])) == Health::Ok);
         assert!(health(&View { checking: true, ..view(vec![]) }) == Health::Unknown);
         assert!(health(&View { has_orchard: false, ..view(vec![]) }) == Health::Unknown);
+    }
+
+    #[test]
+    fn names_what_was_found_during_a_snooze() {
+        let check = json!({"alerts": [{"project": "shop", "path": "/sites/shop", "severity": "high", "problems": ["…"]}]});
+        assert_eq!(with_new_problems(&check), vec![("/sites/shop".to_string(), "shop".to_string())]);
+        assert!(with_new_problems(&json!({"first_check": true})).is_empty());
+
+        let names = |n: usize| (1..=n).map(|i| format!("app-{i}")).collect::<Vec<_>>();
+        assert_eq!(missed_notification(&names(0)), None);
+        assert_eq!(missed_notification(&names(1)).unwrap().0, "Orchard: new problems in 1 project");
+        assert_eq!(missed_notification(&names(6)).unwrap(), (
+            "Orchard: new problems in 6 projects".to_string(),
+            "Found while notifications were snoozed: app-1, app-2, app-3, app-4 and 2 more".to_string(),
+        ));
     }
 
     #[test]

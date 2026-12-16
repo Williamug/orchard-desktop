@@ -2,7 +2,7 @@
 
 See at a glance which of your Laravel projects need attention, from the menu bar on macOS or the system tray on Windows and Linux.
 
-The app is a small companion to the [`orchard`](https://github.com/Williamug/orchard) command, which must be installed. It runs `orchard check` every six hours, shows the result as a leaf, and lists the projects with problems:
+The app is a small companion to the [`orchard`](https://github.com/Williamug/orchard) command, which must be installed. It runs `orchard check` regularly, shows the result as a leaf, and lists the projects with problems:
 
 - 🟢 no known problems
 - 🟠 Laravel or PHP support ends soon, or has ended
@@ -17,7 +17,8 @@ From the menu:
 - **Fix vulnerabilities in a pull request…**, for each vulnerable project. See [below](#fixing-vulnerabilities).
 - **Orchard's pull requests**: the ones it opened that a project doesn't have yet, with the state of their checks. One that is merged stays listed until you pull it.
 - **Check now** and **Open dashboard**. The dashboard is `orchard serve` on port 8484: the app uses one that is already running, or starts one.
-- **Notify me about new problems**: a notification when a check finds something new, as `orchard check` sends. Click it to open the dashboard.
+- **Notifications**: one when a check finds something new, as `orchard check` sends. Click it to open the dashboard. **Snooze until tomorrow** or **for a week** postpones them until 9:00 that morning. The leaf still changes, and what was found meanwhile is announced when the snooze ends.
+- **Check projects**: every 6 hours, once a day or once a week.
 - **Start at login**.
 - **Update to Orchard …**, when there is a new version of the app. See [below](#updating).
 
