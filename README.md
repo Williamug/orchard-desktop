@@ -19,6 +19,7 @@ From the menu:
 - **Check now** and **Open dashboard**. The dashboard is `orchard serve` on port 8484: the app uses one that is already running, or starts one.
 - **Notify me about new problems**: a notification when a check finds something new, as `orchard check` sends. Click it to open the dashboard.
 - **Start at login**.
+- **Update to Orchard …**, when there is a new version of the app. See [below](#updating).
 
 The app works with Orchard 2.6 and later. From Orchard 2.7, it reads the results through `orchard check --json`. The pull requests need the [GitHub CLI](https://cli.github.com), signed in, to show their state. The app looks at them every half hour, and after each check.
 
@@ -52,6 +53,14 @@ Download it from the [latest release](https://github.com/Williamug/orchard-deskt
 | Linux | `Orchard-linux.AppImage`, or `Orchard-linux.deb` for Debian and Ubuntu |
 
 `SHA256SUMS` lists each file's checksum.
+
+Or let Orchard do it: `orchard menubar install` (Orchard 2.8 or newer) downloads it, verifies the checksum and starts it.
+
+## Updating
+
+Once a day, the app asks GitHub for the latest version. If there is a newer one, its menu offers it. Nothing is installed until you choose it: then the app runs `orchard menubar install`, which verifies the download, replaces the app and starts it again.
+
+A copy that Orchard didn't install, such as the `.deb` package, opens the download page instead.
 
 ## Releasing
 
