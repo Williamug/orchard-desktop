@@ -44,6 +44,9 @@ const SUMMARY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const SUMMARY_PROJECTS: usize = 3;
 const TICK: Duration = Duration::from_secs(60);
 const MAX_PROJECTS: usize = 15;
+const NEEDS_ORCHARD: &str = "This needs Orchard 2.9 or newer. Run \"orchard self-update\", or \"composer global update williamug/orchard\".";
+/// Listed in the question before fixing all, and in what could not be fixed
+const LISTED_PROJECTS: usize = 10;
 const MAX_PROBLEMS: usize = 8;
 const NOTIFIED_PROJECTS: usize = 2;
 /// Named after a snooze
@@ -69,6 +72,10 @@ struct AppState {
     status_item: Option<MenuItem<Wry>>,
     /// The project being updated. One at a time.
     updating: Option<String>,
+    /// While fixing all projects: what it is doing, such as "Updating shop (2 of 5)…"
+    progress: Option<String>,
+    /// Fix no more projects after the current one
+    stop: bool,
     /// Orchard's pull requests that the projects don't have yet
     pull_requests: Vec<PullRequest>,
     pull_requests_read: Option<Instant>,
@@ -90,6 +97,8 @@ struct View {
     checked: Option<SystemTime>,
     settings: Settings,
     updating: Option<String>,
+    progress: Option<String>,
+    stop: bool,
     pull_requests: Vec<PullRequest>,
     new_version: Option<String>,
     installing: bool,
@@ -106,6 +115,8 @@ impl AppState {
             checked: self.checked,
             settings: self.settings.clone(),
             updating: self.updating.clone(),
+            progress: self.progress.clone(),
+            stop: self.stop,
             pull_requests: self.pull_requests.clone(),
             new_version: self.new_version.clone(),
             installing: self.installing,
@@ -288,6 +299,14 @@ fn on_menu(app: &AppHandle, id: &str) {
         "login" => {
             let autolaunch = app.autolaunch();
             let _ = if autolaunch.is_enabled().unwrap_or(false) { autolaunch.disable() } else { autolaunch.enable() };
+            refresh(app);
+        }
+        "fix-all" => {
+            let app = app.clone();
+            thread::spawn(move || fix_all(&app));
+        }
+        "stop" => {
+            app.state::<Mutex<AppState>>().lock().unwrap().stop = true;
             refresh(app);
         }
         "update" => {
@@ -808,7 +827,9 @@ fn update_status(app: &AppHandle) {
 }
 
 fn status(state: &View) -> String {
-    if let Some(name) = &state.updating {
+    if let Some(progress) = &state.progress {
+        progress.clone()
+    } else if let Some(name) = &state.updating {
         format!("Updating {name}…")
     } else if state.checking {
         "Checking…".to_string()
@@ -864,7 +885,7 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
             let status = pull_request.status().map(|s| format!(" ({s})")).unwrap_or_default();
             entries.push(Box::new(action(&format!("pr:{}", pull_request.url), &format!("Open {}{status}", pull_request.number()))?));
         }
-        if !project.vulnerabilities.is_empty() && !pull_requests.iter().any(|p| p.replaces_fix()) {
+        if needs_fix(state, project) {
             let label = if state.updating.as_deref() == Some(project.name.as_str()) {
                 "Updating…"
             } else {
@@ -901,6 +922,13 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
     }
 
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    if state.progress.is_some() {
+        let label = if state.stop { "Stopping after this project…" } else { "Stop after this project" };
+        items.push(Box::new(MenuItem::with_id(app, "stop", label, !state.stop, None::<&str>)?));
+    } else if state.projects.iter().filter(|p| needs_fix(state, p)).count() > 1 {
+        let enabled = state.updating.is_none() && !state.checking && !state.installing;
+        items.push(Box::new(MenuItem::with_id(app, "fix-all", "Fix all projects in pull requests…", enabled, None::<&str>)?));
+    }
     items.push(Box::new(MenuItem::with_id(app, "check", "Check now", !state.checking, None::<&str>)?));
     items.push(Box::new(action("dashboard", "Open dashboard")?));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
@@ -918,6 +946,11 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
     items.push(Box::new(action("quit", "Quit Orchard")?));
 
     Ok((menu(&items)?, Some(status_item)))
+}
+
+/// Vulnerable, without an open pull request that updates it
+fn needs_fix(state: &View, project: &ProjectProblems) -> bool {
+    !project.vulnerabilities.is_empty() && !state.pull_requests.iter().any(|p| p.path == project.path && p.replaces_fix())
 }
 
 fn notifications_menu(app: &AppHandle, settings: &Settings) -> tauri::Result<Submenu<Wry>> {
@@ -984,13 +1017,7 @@ fn fix(app: &AppHandle, path: &str) {
     app.state::<Mutex<AppState>>().lock().unwrap().updating = None;
     match result {
         Ok(Some(Opened { url, warning })) => {
-            {
-                let state = app.state::<Mutex<AppState>>();
-                let mut state = state.lock().unwrap();
-                state.pull_requests.retain(|p| p.url != url);
-                let opened = PullRequest { project: name.clone(), path: path.to_string(), url, is_update: true, state: State::Unknown };
-                state.pull_requests.insert(0, opened);
-            }
+            add_pull_request(app, &name, path, url);
             let body = "Review it and merge it when you're ready. It's in the menu too.";
             let _ = app
                 .notification()
@@ -1028,7 +1055,7 @@ fn fix_project(app: &AppHandle, path: &str, name: &str) -> Result<Option<Opened>
     let plan = orchard(app, &[&update[..], &["--dry-run"]].concat())?;
     // Without knowing the configured checks, the default one could replace them
     if plan.get("checks").is_none() {
-        return Err("This needs Orchard 2.9 or newer. Run \"orchard self-update\", or \"composer global update williamug/orchard\".".to_string());
+        return Err(NEEDS_ORCHARD.to_string());
     }
     let project = plan["projects"].get(0).ok_or("Orchard did not find the project.")?;
     if project["reason"].as_str() != Some("DRY_RUN") {
@@ -1036,7 +1063,7 @@ fn fix_project(app: &AppHandle, path: &str, name: &str) -> Result<Option<Opened>
     }
 
     let mut checks = strings(&plan["checks"]);
-    let add_check = checks.is_empty() && Path::new(path).join("tests").is_dir();
+    let add_check = needs_default_check(&checks, path);
     if add_check {
         checks.push(DEFAULT_CHECK.to_string());
     }
@@ -1052,18 +1079,232 @@ fn fix_project(app: &AppHandle, path: &str, name: &str) -> Result<Option<Opened>
         return Ok(None);
     }
 
-    let mut arguments = update.to_vec();
+    open_pull_request(app, path, add_check).map(Some)
+}
+
+/// Whether to run Laravel's tests, because no checks are configured and the project has a tests folder
+fn needs_default_check(checks: &[String], path: &str) -> bool {
+    checks.is_empty() && Path::new(path).join("tests").is_dir()
+}
+
+/// The update itself, after it was confirmed.
+fn open_pull_request(app: &AppHandle, path: &str, add_check: bool) -> Result<Opened, String> {
+    let mut arguments = vec!["update", "--path", path, "--security", "--pull-request"];
     if add_check {
         arguments.extend(["--check", DEFAULT_CHECK]);
     }
     let result = orchard(app, &arguments)?;
     let project = result["projects"].get(0).ok_or("Orchard did not report on the project.")?;
     match (project["status"].as_str(), project["pull_request"].as_str()) {
-        (Some("success"), Some(url)) => {
-            Ok(Some(Opened { url: url.to_string(), warning: project["warning"].as_str().map(String::from) }))
-        }
+        (Some("success"), Some(url)) => Ok(Opened { url: url.to_string(), warning: project["warning"].as_str().map(String::from) }),
         _ => Err(explain(project)),
     }
+}
+
+/// List a pull request that was just opened, until GitHub is asked about it.
+fn add_pull_request(app: &AppHandle, name: &str, path: &str, url: String) {
+    let state = app.state::<Mutex<AppState>>();
+    let mut state = state.lock().unwrap();
+    state.pull_requests.retain(|p| p.url != url);
+    let opened = PullRequest { project: name.to_string(), path: path.to_string(), url, is_update: true, state: State::Unknown };
+    state.pull_requests.insert(0, opened);
+}
+
+/// A project that can be fixed
+struct Ready {
+    name: String,
+    path: String,
+    packages: usize,
+    add_check: bool,
+}
+
+/// Fix every vulnerable project, one after the other, each in its own pull request. One question is asked first,
+/// naming them all. A project that fails is left as it was, and the others go on.
+fn fix_all(app: &AppHandle) {
+    {
+        let state = app.state::<Mutex<AppState>>();
+        let mut state = state.lock().unwrap();
+        if state.updating.is_some() || state.checking || state.installing {
+            return;
+        }
+        state.updating = Some("all projects".to_string());
+        state.progress = Some("Seeing what can be fixed…".to_string());
+        state.stop = false;
+    }
+    refresh(app);
+
+    let result = fix_projects(app);
+
+    let stopped = {
+        let state = app.state::<Mutex<AppState>>();
+        let mut state = state.lock().unwrap();
+        state.updating = None;
+        state.progress = None;
+        std::mem::take(&mut state.stop)
+    };
+    refresh(app);
+    match result {
+        Ok(None) => {}
+        Ok(Some(report)) => {
+            let opened = report.opened;
+            if opened > 0 {
+                let title = if opened == 1 { "1 pull request opened".to_string() } else { format!("{opened} pull requests opened") };
+                let body = "Review them and merge them when you're ready. They're in the menu under Orchard's pull requests.";
+                let _ = app.notification().builder().title(title).body(body).show();
+                let app = app.clone();
+                thread::spawn(move || check(&app));
+            }
+            if !report.failed.is_empty() || (stopped && report.left > 0) {
+                app.dialog()
+                    .message(report_message(&report))
+                    .title("Not every project was fixed")
+                    .kind(MessageDialogKind::Warning)
+                    .blocking_show();
+            }
+        }
+        Err(message) => {
+            app.dialog().message(message).title("No project was updated").kind(MessageDialogKind::Warning).blocking_show();
+        }
+    }
+}
+
+struct Report {
+    opened: usize,
+    /// Name, and why
+    failed: Vec<(String, String)>,
+    /// Not started, because the user stopped
+    left: usize,
+}
+
+/// Returns None if it was cancelled.
+fn fix_projects(app: &AppHandle) -> Result<Option<Report>, String> {
+    // Changes nothing
+    let plan = orchard(app, &["update", "--security", "--pull-request", "--dry-run"])?;
+    if plan.get("checks").is_none() {
+        return Err(NEEDS_ORCHARD.to_string());
+    }
+    let waiting: Vec<String> = {
+        let state = app.state::<Mutex<AppState>>();
+        let state = state.lock().unwrap();
+        state.pull_requests.iter().filter(|p| p.replaces_fix()).map(|p| p.path.clone()).collect()
+    };
+    let checks = strings(&plan["checks"]);
+    let (ready, left_out) = sort_plan(&plan, &waiting, &checks);
+    if ready.is_empty() {
+        return Err(format!("None of them can be fixed this way now.{}", listed(&left_out)));
+    }
+
+    let confirmed = app
+        .dialog()
+        .message(confirmation_for_all(&ready, &left_out, &checks))
+        .title(if ready.len() == 1 { "Fix 1 project?".to_string() } else { format!("Fix {} projects?", ready.len()) })
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom("Update".to_string(), "Cancel".to_string()))
+        .blocking_show();
+    if !confirmed {
+        return Ok(None);
+    }
+
+    let mut report = Report { opened: 0, failed: Vec::new(), left: 0 };
+    for (index, project) in ready.iter().enumerate() {
+        {
+            let state = app.state::<Mutex<AppState>>();
+            let mut state = state.lock().unwrap();
+            if state.stop {
+                report.left = ready.len() - index;
+                break;
+            }
+            state.updating = Some(project.name.clone());
+            state.progress = Some(format!("Updating {} ({} of {})…", project.name, index + 1, ready.len()));
+        }
+        refresh(app);
+        match open_pull_request(app, &project.path, project.add_check) {
+            Ok(opened) => {
+                report.opened += 1;
+                add_pull_request(app, &project.name, &project.path, opened.url);
+            }
+            Err(message) => report.failed.push((project.name.clone(), message)),
+        }
+    }
+    Ok(Some(report))
+}
+
+/// The projects that an update would change, and the vulnerable ones it can't, with a short reason.
+fn sort_plan(plan: &Value, waiting: &[String], checks: &[String]) -> (Vec<Ready>, Vec<(String, String)>) {
+    let (mut ready, mut left_out) = (Vec::new(), Vec::new());
+    for project in plan["projects"].as_array().into_iter().flatten() {
+        let (Some(name), Some(path)) = (project["name"].as_str(), project["path"].as_str()) else { continue };
+        let reason = match project["reason"].as_str().unwrap_or_default() {
+            "NOT_VULNERABLE" => continue,
+            // Its pull request is already open
+            _ if waiting.iter().any(|p| p == path) => continue,
+            "DRY_RUN" => {
+                let (name, path, packages) = (name.to_string(), path.to_string(), strings(&project["packages"]).len());
+                ready.push(Ready { add_check: needs_default_check(checks, &path), name, path, packages });
+                continue;
+            }
+            "UNPUSHED_BASE" => "its branch isn't on GitHub",
+            "NOT_GIT_REPO" => "not in a git repository",
+            "BRANCH_EXISTS" => "today's update branch already exists",
+            "AUDIT_FAILED" => "its packages couldn't be checked",
+            other => other,
+        };
+        left_out.push((name.to_string(), reason.to_string()));
+    }
+    (ready, left_out)
+}
+
+/// "\n\nLeft out:\n• blog: its branch isn't on GitHub"
+fn listed(left_out: &[(String, String)]) -> String {
+    if left_out.is_empty() {
+        return String::new();
+    }
+    format!("\n\nLeft out:\n{}", list(left_out.iter().map(|(name, reason)| format!("{name}: {reason}"))))
+}
+
+fn list(lines: impl ExactSizeIterator<Item = String>) -> String {
+    let more = lines.len().saturating_sub(LISTED_PROJECTS);
+    let mut shown: Vec<String> = lines.take(LISTED_PROJECTS).map(|line| format!("• {line}")).collect();
+    if more > 0 {
+        shown.push(format!("and {more} more"));
+    }
+    shown.join("\n")
+}
+
+fn confirmation_for_all(ready: &[Ready], left_out: &[(String, String)], checks: &[String]) -> String {
+    let projects = list(ready.iter().map(|p| {
+        let packages = if p.packages == 1 { "1 package".to_string() } else { format!("{} packages", p.packages) };
+        let untested = if checks.is_empty() && !p.add_check { ", no tests will run" } else { "" };
+        format!("{}: {packages}{untested}", p.name)
+    }));
+    let tests = if checks.is_empty() { format!("\"{DEFAULT_CHECK}\"") } else { checks.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(" and ") };
+    let tested = if checks.is_empty() && !ready.iter().any(|p| p.add_check) {
+        String::new()
+    } else {
+        format!("{tests} then runs{}. If it fails, nothing is committed for that project, and the others go on. ", if checks.is_empty() { " where there are tests" } else { "" })
+    };
+    format!(
+        "Orchard will update the vulnerable packages of these projects, one after the other:\n{projects}\n\n\
+         Each is updated in a separate copy, on a new branch. Your folders and the branches they are on stay exactly as they are. \
+         {tested}Each gets its own pull request for you to review. Orchard never merges them.{}",
+        listed(left_out)
+    )
+}
+
+fn report_message(report: &Report) -> String {
+    let mut parts = Vec::new();
+    if report.opened > 0 {
+        parts.push(format!("Pull requests opened: {}.", report.opened));
+    }
+    if !report.failed.is_empty() {
+        // The first line says what happened, the rest is output
+        let failed = report.failed.iter().map(|(name, why)| format!("{name}: {}", truncate(why.lines().next().unwrap_or_default(), 200)));
+        parts.push(format!("Not updated:\n{}", list(failed)));
+    }
+    if report.left > 0 {
+        parts.push(format!("You stopped before {} more.", report.left));
+    }
+    parts.join("\n\n")
 }
 
 fn strings(json: &Value) -> Vec<String> {
@@ -1378,6 +1619,8 @@ mod tests {
             checked: Some(SystemTime::now()),
             settings: Settings::default(),
             updating: None,
+            progress: None,
+            stop: false,
             pull_requests: Vec::new(),
             new_version: None,
             installing: false,
@@ -1419,6 +1662,36 @@ mod tests {
             "3 projects need attention, 2 with known vulnerabilities. Start with shop, api, blog. 1 pull request is waiting."
         );
         assert_eq!(summary(&projects[2..], &[]), "1 project needs attention. Start with blog.");
+    }
+
+    #[test]
+    fn asks_once_for_all_projects() {
+        let project = |name: &str, reason: &str, packages: Value| json!({"name": name, "path": format!("/none/{name}"), "reason": reason, "packages": packages});
+        let plan = json!({"projects": [
+            project("shop", "DRY_RUN", json!(["laravel/framework", "guzzlehttp/guzzle"])),
+            project("api", "DRY_RUN", json!(["laravel/framework"])),
+            project("busy", "DRY_RUN", json!(["laravel/framework"])),
+            project("blog", "UNPUSHED_BASE", json!([])),
+            project("fine", "NOT_VULNERABLE", json!([]))
+        ]});
+        let (ready, left_out) = sort_plan(&plan, &["/none/busy".to_string()], &[]);
+        assert_eq!(ready.iter().map(|p| (p.name.as_str(), p.packages)).collect::<Vec<_>>(), vec![("shop", 2), ("api", 1)]);
+        assert_eq!(left_out, vec![("blog".to_string(), "its branch isn't on GitHub".to_string())]);
+
+        let untested = confirmation_for_all(&ready, &left_out, &[]);
+        assert!(untested.contains("• shop: 2 packages, no tests will run\n• api: 1 package, no tests will run"));
+        assert!(!untested.contains("then runs"));
+        assert!(untested.ends_with("Left out:\n• blog: its branch isn't on GitHub"));
+        let tested = confirmation_for_all(&ready, &[], &["composer test".to_string()]);
+        assert!(tested.contains("\"composer test\" then runs. If it fails, nothing is committed for that project"));
+        assert!(tested.ends_with("Orchard never merges them."));
+    }
+
+    #[test]
+    fn reports_what_was_not_fixed() {
+        let report = Report { opened: 2, failed: vec![("api".into(), "Check failed: php artisan test.\n\noutput".into())], left: 3 };
+        assert_eq!(report_message(&report), "Pull requests opened: 2.\n\nNot updated:\n• api: Check failed: php artisan test.\n\nYou stopped before 3 more.");
+        assert!(list((0..12).map(|i| i.to_string())).ends_with("• 9\nand 2 more"));
     }
 
     #[test]
