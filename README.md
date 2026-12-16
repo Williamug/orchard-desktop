@@ -27,6 +27,22 @@ The app works with Orchard 2.6 and later. From Orchard 2.7, it reads the results
 
 The builds aren't signed, so the first time, macOS and Windows warn that they can't check the app. On macOS, open it once, then choose "Open Anyway" in System Settings › Privacy & Security. On Windows, choose More info › Run anyway.
 
+## Installing
+
+Download it from the [latest release](https://github.com/Williamug/orchard-desktop/releases/latest):
+
+| System | File |
+| :--- | :--- |
+| macOS (Apple Silicon and Intel) | `Orchard-macos.dmg`: open it and drag Orchard to Applications |
+| Windows | `Orchard-windows-setup.exe`, or `Orchard-windows.msi` |
+| Linux | `Orchard-linux.AppImage`, or `Orchard-linux.deb` for Debian and Ubuntu |
+
+`SHA256SUMS` lists each file's checksum.
+
+## Releasing
+
+Raise the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, merge, then push a tag such as `v0.2.0`. The workflow builds all three systems and publishes the release. It refuses a tag that doesn't match the version.
+
 ## Building
 
 Needs [Rust](https://rustup.rs), Node.js and, on macOS, the Xcode command line tools.
