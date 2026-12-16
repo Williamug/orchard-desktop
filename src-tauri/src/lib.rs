@@ -10,19 +10,25 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tauri::image::Image;
-use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::{TrayIcon, TrayIconBuilder};
+use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Wry};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 const TRAY_ID: &str = "orchard";
 const DASHBOARD_PORT: u16 = 8484;
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const TICK: Duration = Duration::from_secs(60);
 const MAX_PROJECTS: usize = 15;
 const MAX_PROBLEMS: usize = 8;
+const NOTIFIED_PROJECTS: usize = 2;
 const INSTALL_URL: &str = "https://github.com/Williamug/orchard/blob/main/docs/installation.md";
+const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "unknown"];
 
 /// What the app knows, shared between the menu and the background checks.
 #[derive(Default)]
@@ -35,6 +41,45 @@ struct AppState {
     projects: Vec<ProjectProblems>,
     checked: Option<SystemTime>,
     dashboard: Option<Child>,
+    settings: Settings,
+    /// The "Checked … ago" line, updated every minute without rebuilding the menu
+    status_item: Option<MenuItem<Wry>>,
+}
+
+/// A copy of what the menu shows. The tray is updated on the main thread, so the state's lock must not be
+/// held meanwhile: a menu click, which also runs there, would wait for it forever.
+struct View {
+    has_orchard: bool,
+    checking: bool,
+    last_error: Option<String>,
+    projects: Vec<ProjectProblems>,
+    checked: Option<SystemTime>,
+    notifications: bool,
+}
+
+impl AppState {
+    fn view(&self) -> View {
+        View {
+            has_orchard: self.orchard.is_some(),
+            checking: self.checking,
+            last_error: self.last_error.clone(),
+            projects: self.projects.clone(),
+            checked: self.checked,
+            notifications: self.settings.notifications,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    notifications: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { notifications: true }
+    }
 }
 
 #[derive(Clone)]
@@ -54,12 +99,41 @@ struct Problem {
     worst: u8,
 }
 
-/// "1 critical, 3 high"
-fn count_severities(counts: &BTreeMap<u8, usize>) -> String {
-    counts.iter().map(|(rank, count)| format!("{count} {}", SEVERITIES[*rank as usize])).collect::<Vec<_>>().join(", ")
+/// A problem as Orchard reports it
+struct Found {
+    text: String,
+    severity: Option<String>,
+    /// For vulnerabilities: "composer" or "npm"
+    manager: Option<String>,
+    package: Option<String>,
 }
 
 impl ProjectProblems {
+    fn new(name: String, path: String, found: Vec<Found>) -> Self {
+        let mut vulnerabilities = BTreeMap::new();
+        let mut packages: BTreeMap<String, BTreeMap<u8, usize>> = BTreeMap::new();
+        let mut problems = Vec::new();
+
+        for problem in found {
+            match (&problem.manager, &problem.package, &problem.severity) {
+                (Some(manager), Some(package), Some(severity)) => {
+                    let rank = rank(severity);
+                    *vulnerabilities.entry(rank).or_insert(0) += 1;
+                    let name = if manager == "npm" { format!("{package} (npm)") } else { package.clone() };
+                    *packages.entry(name).or_default().entry(rank).or_insert(0) += 1;
+                }
+                _ => problems.push(Problem { label: problem.text, worst: 9 }),
+            }
+        }
+        for (package, counts) in packages {
+            let worst = counts.keys().next().copied().unwrap_or(4);
+            problems.push(Problem { label: format!("{package} — {}", count_severities(&counts)), worst });
+        }
+        problems.sort_by(|a, b| a.worst.cmp(&b.worst).then(a.label.cmp(&b.label)));
+
+        ProjectProblems { name, path, problems, vulnerabilities }
+    }
+
     /// 0 is critical. Problems without a severity, such as support ending, come last.
     fn worst(&self) -> u8 {
         self.vulnerabilities.keys().next().copied().unwrap_or(9)
@@ -73,7 +147,14 @@ impl ProjectProblems {
     }
 }
 
-const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "unknown"];
+fn rank(severity: &str) -> u8 {
+    SEVERITIES.iter().position(|s| *s == severity).unwrap_or(4) as u8
+}
+
+/// "1 critical, 3 high"
+fn count_severities(counts: &BTreeMap<u8, usize>) -> String {
+    counts.iter().map(|(rank, count)| format!("{count} {}", SEVERITIES[*rank as usize])).collect::<Vec<_>>().join(", ")
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Health {
@@ -83,58 +164,47 @@ enum Health {
     Unknown,
 }
 
-// The last check, as Orchard keeps it in ~/.orchard/last-check.json
-#[derive(Deserialize)]
-struct LastCheck {
-    projects: BTreeMap<String, LastCheckProject>,
-}
-
-#[derive(Deserialize)]
-struct LastCheckProject {
-    name: String,
-    #[serde(default)]
-    problems: BTreeMap<String, LastCheckProblem>,
-}
-
-#[derive(Deserialize)]
-struct LastCheckProblem {
-    text: String,
-    severity: Option<String>,
-}
-
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .manage(Mutex::new(AppState::default()))
         .setup(|app| {
             // A menu bar app: no Dock icon
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+            let handle = app.handle().clone();
             {
-                let state = app.state::<Mutex<AppState>>();
+                let state = handle.state::<Mutex<AppState>>();
                 let mut state = state.lock().unwrap();
+                state.settings = load_settings(&handle);
                 state.path = terminal_path();
                 state.orchard = find_orchard(&state.path);
             }
-            load_last_check(app.handle());
+            load_last(&handle);
 
             TrayIconBuilder::with_id(TRAY_ID)
-                .icon(icon(health(app.handle())))
+                .icon(icon(Health::Unknown))
                 .tooltip("Orchard")
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
                 .build(app)?;
-            refresh(app.handle());
+            refresh(&handle);
 
-            // Check now if the last check is old, then regularly
-            let handle = app.handle().clone();
+            // A click on a notification opens the dashboard
+            let clicked = handle.clone();
+            let _ = handle.notification().on_action(move |_| open_dashboard(&clicked, None));
+
+            // Check when the last check is old, and keep "Checked … ago" up to date
             thread::spawn(move || loop {
                 let age = handle.state::<Mutex<AppState>>().lock().unwrap().checked.and_then(|t| t.elapsed().ok());
-                if age.map_or(true, |age| age >= CHECK_EVERY) {
+                if age.is_none_or(|age| age >= CHECK_EVERY) {
                     check(&handle);
                 }
-                thread::sleep(Duration::from_secs(15 * 60));
+                thread::sleep(TICK);
+                update_status(&handle);
             });
 
             Ok(())
@@ -161,6 +231,20 @@ fn on_menu(app: &AppHandle, id: &str) {
         "install" => {
             let _ = app.opener().open_url(INSTALL_URL, None::<&str>);
         }
+        "notifications" => {
+            {
+                let state = app.state::<Mutex<AppState>>();
+                let mut state = state.lock().unwrap();
+                state.settings.notifications = !state.settings.notifications;
+                save_settings(app, &state.settings);
+            }
+            refresh(app);
+        }
+        "login" => {
+            let autolaunch = app.autolaunch();
+            let _ = if autolaunch.is_enabled().unwrap_or(false) { autolaunch.disable() } else { autolaunch.enable() };
+            refresh(app);
+        }
         "quit" => app.exit(0),
         _ => {
             if let Some(path) = id.strip_prefix("open:") {
@@ -172,104 +256,137 @@ fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
-/// Run `orchard check`, which also saves what it found, then show the result.
-fn check(app: &AppHandle) {
+fn settings_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|dir| dir.join("settings.json"))
+}
+
+fn load_settings(app: &AppHandle) -> Settings {
+    settings_file(app)
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|contents| serde_json::from_str(&contents).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(app: &AppHandle, settings: &Settings) {
+    if let Some(file) = settings_file(app) {
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(file, serde_json::to_string_pretty(settings).unwrap_or_default());
+    }
+}
+
+/// Run `orchard` with the terminal's PATH. Returns its JSON output, or why it failed.
+fn orchard(app: &AppHandle, arguments: &[&str]) -> Result<Value, String> {
     let (orchard, path) = {
         let state = app.state::<Mutex<AppState>>();
+        let state = state.lock().unwrap();
+        (state.orchard.clone().ok_or("The orchard command was not found")?, state.path.clone())
+    };
+    let output = Command::new(orchard)
+        .args(arguments)
+        .args(["--json", "--no-interaction"])
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| error.to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json = serde_json::from_str::<Value>(&stdout).ok();
+
+    // check exits with 1 when it found something new, which is not an error
+    match (output.status.code(), json) {
+        (_, Some(json)) if json.get("error").is_some() => Err(json["error"].as_str().unwrap_or("Orchard failed").to_string()),
+        (Some(0 | 1), Some(json)) => Ok(json),
+        _ => Err(String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .chain(stdout.lines())
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("Orchard failed")
+            .trim()
+            .to_string()),
+    }
+}
+
+/// What the last check found, without checking again.
+fn load_last(app: &AppHandle) {
+    match orchard(app, &["check", "--last"]) {
+        Ok(json) if json.get("format").is_some() => apply(app, &json),
+        // Orchard 2.6 and older have no --last: read their file
+        _ => load_last_check_file(app),
+    }
+}
+
+/// Run `orchard check`, which also saves what it found, then show and announce the result.
+fn check(app: &AppHandle) {
+    {
+        let state = app.state::<Mutex<AppState>>();
         let mut state = state.lock().unwrap();
-        if state.checking {
+        if state.checking || state.orchard.is_none() {
             return;
         }
-        match state.orchard.clone() {
-            Some(orchard) => {
-                state.checking = true;
-                (orchard, state.path.clone())
-            }
-            None => return,
-        }
-    };
+        state.checking = true;
+    }
     refresh(app);
 
-    // The app shows its own state, so Orchard's notification is not needed
-    let output = Command::new(&orchard)
-        .args(["check", "--json", "--no-notify", "--no-interaction"])
-        .env("PATH", &path)
-        .stdin(Stdio::null())
-        .output();
-
-    let error = match output {
-        // 1 means "something new", which is not an error
-        Ok(output) if matches!(output.status.code(), Some(0) | Some(1)) => None,
-        Ok(output) => Some(first_line(&String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr))),
-        Err(error) => Some(error.to_string()),
-    };
+    // The app announces new problems itself, so Orchard's notification is not needed
+    let result = orchard(app, &["check", "--no-notify"]);
 
     {
         let state = app.state::<Mutex<AppState>>();
         let mut state = state.lock().unwrap();
         state.checking = false;
-        state.last_error = error;
+        state.last_error = result.as_ref().err().cloned();
     }
-    load_last_check(app);
+
+    if let Ok(json) = &result {
+        if json.get("problems").is_some() {
+            apply(app, json);
+        } else {
+            load_last_check_file(app);
+        }
+        notify(app, json);
+    }
     refresh(app);
 }
 
-fn first_line(stdout: &str, stderr: &str) -> String {
-    // Orchard reports errors as {"error": "…"} with --json
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout) {
-        if let Some(error) = value.get("error").and_then(|e| e.as_str()) {
-            return error.to_string();
-        }
-    }
-    stderr.lines().chain(stdout.lines()).find(|l| !l.trim().is_empty()).unwrap_or("Orchard failed").trim().to_string()
-}
-
-fn last_check_file() -> Option<PathBuf> {
-    home().map(|home| home.join(".orchard").join("last-check.json"))
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
-}
-
-fn load_last_check(app: &AppHandle) {
-    let Some(file) = last_check_file() else { return };
-    let checked = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-    let Ok(contents) = std::fs::read_to_string(&file) else { return };
-    let Ok(last) = serde_json::from_str::<LastCheck>(&contents) else { return };
-
-    let mut projects: Vec<ProjectProblems> = last
-        .projects
-        .into_iter()
-        .filter(|(_, p)| !p.problems.is_empty())
-        .map(|(path, p)| {
-            let mut vulnerabilities = BTreeMap::new();
-            let mut packages: BTreeMap<String, BTreeMap<u8, usize>> = BTreeMap::new();
-            let mut problems = Vec::new();
-
-            for (key, problem) in &p.problems {
-                // Keys are "composer:package:advisory", "npm:package:advisory" or "support:…"
-                let mut parts = key.splitn(3, ':');
-                match (parts.next(), parts.next(), &problem.severity) {
-                    (Some(manager @ ("composer" | "npm")), Some(package), Some(severity)) => {
-                        let rank = SEVERITIES.iter().position(|s| s == severity).unwrap_or(4) as u8;
-                        *vulnerabilities.entry(rank).or_insert(0) += 1;
-                        let name = if manager == "npm" { format!("{package} (npm)") } else { package.to_string() };
-                        *packages.entry(name).or_default().entry(rank).or_insert(0) += 1;
-                    }
-                    _ => problems.push(Problem { label: problem.text.clone(), worst: 9 }),
-                }
-            }
-            for (package, counts) in packages {
-                let worst = counts.keys().next().copied().unwrap_or(4);
-                problems.push(Problem { label: format!("{package} — {}", count_severities(&counts)), worst });
-            }
-            problems.sort_by(|a, b| a.worst.cmp(&b.worst).then(a.label.cmp(&b.label)));
-
-            ProjectProblems { name: p.name, path, problems, vulnerabilities }
+/// Show a check's result, from `orchard check --json` or `orchard check --last --json`.
+fn apply(app: &AppHandle, json: &Value) {
+    let projects = json["problems"]
+        .as_array()
+        .map(|projects| {
+            projects
+                .iter()
+                .map(|project| {
+                    let found = project["problems"]
+                        .as_array()
+                        .map(|problems| {
+                            problems
+                                .iter()
+                                .map(|p| Found {
+                                    text: p["text"].as_str().unwrap_or_default().to_string(),
+                                    severity: p["severity"].as_str().map(String::from),
+                                    manager: p["manager"].as_str().map(String::from),
+                                    package: p["package"].as_str().map(String::from),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    ProjectProblems::new(
+                        project["name"].as_str().unwrap_or_default().to_string(),
+                        project["path"].as_str().unwrap_or_default().to_string(),
+                        found,
+                    )
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
+    let checked = json["checked_at"]
+        .as_str()
+        .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+        .map(|time| SystemTime::UNIX_EPOCH + Duration::from_secs(time.timestamp().max(0) as u64));
 
+    set_projects(app, projects, checked);
+}
+
+fn set_projects(app: &AppHandle, mut projects: Vec<ProjectProblems>, checked: Option<SystemTime>) {
     // Most severe first, then most problems
     projects.sort_by(|a, b| a.worst().cmp(&b.worst()).then(b.problems.len().cmp(&a.problems.len())).then(a.name.cmp(&b.name)));
 
@@ -279,10 +396,104 @@ fn load_last_check(app: &AppHandle) {
     state.checked = checked;
 }
 
-fn health(app: &AppHandle) -> Health {
-    let state = app.state::<Mutex<AppState>>();
-    let state = state.lock().unwrap();
-    if state.orchard.is_none() || state.checking || state.checked.is_none() {
+/// Orchard 2.6 and older: ~/.orchard/last-check.json, which is internal to Orchard
+fn load_last_check_file(app: &AppHandle) {
+    #[derive(Deserialize)]
+    struct LastCheck {
+        projects: BTreeMap<String, LastCheckProject>,
+    }
+    #[derive(Deserialize)]
+    struct LastCheckProject {
+        name: String,
+        #[serde(default)]
+        problems: BTreeMap<String, LastCheckProblem>,
+    }
+    #[derive(Deserialize)]
+    struct LastCheckProblem {
+        text: String,
+        severity: Option<String>,
+    }
+
+    let Some(file) = home().map(|home| home.join(".orchard").join("last-check.json")) else { return };
+    let checked = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+    let Ok(contents) = std::fs::read_to_string(&file) else { return };
+    let Ok(last) = serde_json::from_str::<LastCheck>(&contents) else { return };
+
+    let projects = last
+        .projects
+        .into_iter()
+        .filter(|(path, p)| !p.problems.is_empty() && Path::new(path).is_dir())
+        .map(|(path, p)| {
+            let found = p
+                .problems
+                .into_iter()
+                .map(|(key, problem)| {
+                    // Keys are "composer:package:advisory", "npm:package:advisory" or "support:…"
+                    let mut parts = key.splitn(3, ':');
+                    let (kind, package) = (parts.next().unwrap_or_default(), parts.next());
+                    let vulnerable = kind == "composer" || kind == "npm";
+                    Found {
+                        text: problem.text,
+                        severity: problem.severity,
+                        manager: vulnerable.then(|| kind.to_string()),
+                        package: if vulnerable { package.map(String::from) } else { None },
+                    }
+                })
+                .collect();
+            ProjectProblems::new(p.name, path, found)
+        })
+        .collect();
+
+    set_projects(app, projects, checked);
+}
+
+/// Announce what a check found that is new, as `orchard check` itself would.
+fn notify(app: &AppHandle, json: &Value) {
+    if !app.state::<Mutex<AppState>>().lock().unwrap().settings.notifications {
+        return;
+    }
+
+    let (title, body) = if json["first_check"].as_bool() == Some(true) {
+        let (projects, affected) = (json["projects"].as_u64().unwrap_or(0), json["with_problems"].as_u64().unwrap_or(0));
+        if projects == 0 {
+            return;
+        }
+        let summary = if affected == 0 {
+            format!("None of your {projects} projects has a known problem")
+        } else {
+            format!("{affected} of {projects} projects need attention")
+        };
+        ("Orchard is checking your projects".to_string(), format!("{summary}. From now on, you will hear about new problems only."))
+    } else {
+        let alerts = json["alerts"].as_array().cloned().unwrap_or_default();
+        if alerts.is_empty() {
+            return;
+        }
+        let mut lines: Vec<String> = alerts
+            .iter()
+            .take(NOTIFIED_PROJECTS)
+            .map(|alert| {
+                let problems: Vec<&str> = alert["problems"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                let more = if problems.len() > 1 { format!(" and {} more", problems.len() - 1) } else { String::new() };
+                format!("{}: {}{more}", alert["project"].as_str().unwrap_or_default(), problems.first().unwrap_or(&""))
+            })
+            .collect();
+        if alerts.len() > NOTIFIED_PROJECTS {
+            lines.push(format!("and {} more projects", alerts.len() - NOTIFIED_PROJECTS));
+        }
+        let title = if alerts.len() == 1 { "Orchard: new problem".to_string() } else { format!("Orchard: {} projects have new problems", alerts.len()) };
+        (title, lines.join("\n"))
+    };
+
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+fn health(state: &View) -> Health {
+    if !state.has_orchard || state.checking || state.checked.is_none() {
         Health::Unknown
     } else if state.projects.iter().any(|p| !p.vulnerabilities.is_empty()) {
         Health::Problem
@@ -305,75 +516,73 @@ fn icon(health: Health) -> Image<'static> {
 
 /// Rebuild the icon, tooltip and menu from the state.
 fn refresh(app: &AppHandle) {
-    let health = health(app);
     let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
-    let _ = tray.set_icon(Some(icon(health)));
-    if std::env::var_os("ORCHARD_DESKTOP_DEBUG").is_some() {
-        let state = app.state::<Mutex<AppState>>();
-        let state = state.lock().unwrap();
-        eprintln!(
-            "[menu] icon={} orchard={:?} checking={} error={:?} projects={}",
-            match health { Health::Ok => "ok", Health::Warning => "warning", Health::Problem => "problem", Health::Unknown => "unknown" },
-            state.orchard, state.checking, state.last_error, state.projects.len(),
-        );
-        for project in state.projects.iter().take(MAX_PROJECTS) {
-            eprintln!("[menu]   {} — {}", project.name, project.summary());
-            for problem in project.problems.iter().take(MAX_PROBLEMS) {
-                eprintln!("[menu]       {}", problem.label);
-            }
-        }
-    }
-    if let Ok(menu) = build_menu(app) {
-        let _ = tray.set_menu(Some(menu));
-    }
-    let _ = set_tooltip(&tray, app);
-}
+    let start_at_login = app.autolaunch().is_enabled().unwrap_or(false);
+    let state = app.state::<Mutex<AppState>>().lock().unwrap().view();
+    let health = health(&state);
 
-fn set_tooltip(tray: &TrayIcon, app: &AppHandle) -> tauri::Result<()> {
-    let state = app.state::<Mutex<AppState>>();
-    let count = state.lock().unwrap().projects.len();
-    tray.set_tooltip(Some(match count {
+    let _ = tray.set_icon(Some(icon(health)));
+    let _ = tray.set_tooltip(Some(match state.projects.len() {
         0 => "Orchard".to_string(),
         1 => "Orchard: 1 project needs attention".to_string(),
         n => format!("Orchard: {n} projects need attention"),
-    }))
-}
-
-fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
-    let state = app.state::<Mutex<AppState>>();
-    let state = state.lock().unwrap();
-    let mut items: Vec<Box<dyn IsMenuItem<Wry>>> = Vec::new();
-    let text = |label: &str| MenuItem::new(app, label, false, None::<&str>);
-    let action = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
-
-    if state.orchard.is_none() {
-        items.push(Box::new(text("The orchard command was not found")?));
-        items.push(Box::new(action("install", "How to install Orchard…")?));
-        items.push(Box::new(PredefinedMenuItem::separator(app)?));
-        items.push(Box::new(action("quit", "Quit Orchard")?));
-        return Menu::with_items(app, &items.iter().map(|i| i.as_ref()).collect::<Vec<_>>());
+    }));
+    if let Ok((menu, status_item)) = build_menu(app, &state, start_at_login) {
+        let _ = tray.set_menu(Some(menu));
+        app.state::<Mutex<AppState>>().lock().unwrap().status_item = status_item;
     }
 
-    let headline = match (state.checked, state.projects.len()) {
-        (None, _) => "Not checked yet".to_string(),
-        (Some(_), 0) => "No known problems".to_string(),
-        (Some(_), 1) => "1 project needs attention".to_string(),
-        (Some(_), n) => format!("{n} projects need attention"),
-    };
-    items.push(Box::new(text(&headline)?));
+    if std::env::var_os("ORCHARD_DESKTOP_DEBUG").is_some() {
+        debug(&state, health, start_at_login);
+    }
+}
 
-    let status = if state.checking {
+fn update_status(app: &AppHandle) {
+    let (item, text) = {
+        let state = app.state::<Mutex<AppState>>();
+        let state = state.lock().unwrap();
+        (state.status_item.clone(), status(&state.view()))
+    };
+    if let Some(item) = item {
+        let _ = item.set_text(text);
+    }
+}
+
+fn status(state: &View) -> String {
+    if state.checking {
         "Checking…".to_string()
     } else if let Some(error) = &state.last_error {
         format!("Last check failed: {}", truncate(error, 60))
     } else if let Some(checked) = state.checked {
         format!("Checked {}", ago(checked))
     } else {
-        String::new()
-    };
-    if !status.is_empty() {
-        items.push(Box::new(text(&status)?));
+        "Not checked yet".to_string()
     }
+}
+
+fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Result<(Menu<Wry>, Option<MenuItem<Wry>>)> {
+    let mut items: Vec<Box<dyn IsMenuItem<Wry>>> = Vec::new();
+    let text = |label: &str| MenuItem::new(app, label, false, None::<&str>);
+    let action = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
+    let menu = |items: &[Box<dyn IsMenuItem<Wry>>]| Menu::with_items(app, &items.iter().map(|i| i.as_ref()).collect::<Vec<_>>());
+
+    if !state.has_orchard {
+        items.push(Box::new(text("The orchard command was not found")?));
+        items.push(Box::new(action("install", "How to install Orchard…")?));
+        items.push(Box::new(PredefinedMenuItem::separator(app)?));
+        items.push(Box::new(action("quit", "Quit Orchard")?));
+        return Ok((menu(&items)?, None));
+    }
+
+    let headline = match (state.checked, state.projects.len()) {
+        (None, _) => "Orchard".to_string(),
+        (Some(_), 0) => "No known problems".to_string(),
+        (Some(_), 1) => "1 project needs attention".to_string(),
+        (Some(_), n) => format!("{n} projects need attention"),
+    };
+    items.push(Box::new(text(&headline)?));
+    let status_item = text(&status(state))?;
+    items.push(Box::new(status_item.clone()));
 
     if !state.projects.is_empty() {
         items.push(Box::new(PredefinedMenuItem::separator(app)?));
@@ -405,9 +614,35 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     items.push(Box::new(MenuItem::with_id(app, "check", "Check now", !state.checking, None::<&str>)?));
     items.push(Box::new(action("dashboard", "Open dashboard")?));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    items.push(Box::new(CheckMenuItem::with_id(app, "notifications", "Notify me about new problems", true, state.notifications, None::<&str>)?));
+    items.push(Box::new(CheckMenuItem::with_id(app, "login", "Start at login", true, start_at_login, None::<&str>)?));
+    items.push(Box::new(PredefinedMenuItem::separator(app)?));
     items.push(Box::new(action("quit", "Quit Orchard")?));
 
-    Menu::with_items(app, &items.iter().map(|i| i.as_ref()).collect::<Vec<_>>())
+    Ok((menu(&items)?, Some(status_item)))
+}
+
+fn debug(state: &View, health: Health, start_at_login: bool) {
+    eprintln!(
+        "[menu] icon={} orchard={:?} status={:?} projects={} notifications={} login={}",
+        match health {
+            Health::Ok => "ok",
+            Health::Warning => "warning",
+            Health::Problem => "problem",
+            Health::Unknown => "unknown",
+        },
+        state.has_orchard,
+        status(state),
+        state.projects.len(),
+        state.notifications,
+        start_at_login,
+    );
+    for project in state.projects.iter().take(MAX_PROJECTS) {
+        eprintln!("[menu]   {} — {}", project.name, project.summary());
+        for problem in project.problems.iter().take(MAX_PROBLEMS) {
+            eprintln!("[menu]       {}", problem.label);
+        }
+    }
 }
 
 fn reveal_label() -> &'static str {
