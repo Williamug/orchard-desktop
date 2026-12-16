@@ -1,6 +1,8 @@
 //! Orchard in the menu bar. The app runs the `orchard` command and shows what it found:
 //! all checking, updating and upgrading stays in Orchard itself.
 
+mod pull_requests;
+
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
@@ -21,9 +23,13 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
+use pull_requests::{PullRequest, State};
+
 const TRAY_ID: &str = "orchard";
 const DASHBOARD_PORT: u16 = 8484;
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often to look at the pull requests, which are merged more often than new vulnerabilities are found
+const PULL_REQUESTS_EVERY: Duration = Duration::from_secs(30 * 60);
 const TICK: Duration = Duration::from_secs(60);
 const MAX_PROJECTS: usize = 15;
 const MAX_PROBLEMS: usize = 8;
@@ -49,8 +55,9 @@ struct AppState {
     status_item: Option<MenuItem<Wry>>,
     /// The project being updated. One at a time.
     updating: Option<String>,
-    /// Pull requests opened from the menu, by project path
-    pull_requests: BTreeMap<String, String>,
+    /// Orchard's pull requests that the projects don't have yet
+    pull_requests: Vec<PullRequest>,
+    pull_requests_read: Option<Instant>,
 }
 
 /// A copy of what the menu shows. The tray is updated on the main thread, so the state's lock must not be
@@ -63,7 +70,7 @@ struct View {
     checked: Option<SystemTime>,
     notifications: bool,
     updating: Option<String>,
-    pull_requests: BTreeMap<String, String>,
+    pull_requests: Vec<PullRequest>,
 }
 
 impl AppState {
@@ -215,6 +222,10 @@ pub fn run() {
                 if age.is_none_or(|age| age >= CHECK_EVERY) {
                     check(&handle);
                 }
+                let read = handle.state::<Mutex<AppState>>().lock().unwrap().pull_requests_read;
+                if read.is_none_or(|read| read.elapsed() >= PULL_REQUESTS_EVERY) {
+                    read_pull_requests(&handle);
+                }
                 thread::sleep(TICK);
                 update_status(&handle);
             });
@@ -361,6 +372,32 @@ fn check(app: &AppHandle) {
             load_last_check_file(app);
         }
         notify(app, json);
+    }
+    refresh(app);
+    read_pull_requests(app);
+}
+
+/// Find Orchard's pull requests that wait to be merged or pulled. Changes nothing.
+fn read_pull_requests(app: &AppHandle) {
+    let path = {
+        let state = app.state::<Mutex<AppState>>();
+        let mut state = state.lock().unwrap();
+        if state.orchard.is_none() {
+            return;
+        }
+        state.pull_requests_read = Some(Instant::now());
+        state.path.clone()
+    };
+    // On failure, keep showing the ones found before
+    let Ok(scan) = orchard(app, &["scan"]) else { return };
+    let found = pull_requests::ask_github(pull_requests::parse(&scan), &path);
+    {
+        let state = app.state::<Mutex<AppState>>();
+        let mut state = state.lock().unwrap();
+        if state.pull_requests == found {
+            return;
+        }
+        state.pull_requests = found;
     }
     refresh(app);
 }
@@ -627,9 +664,12 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
             entries.push(Box::new(text(&format!("and {} more", project.problems.len() - MAX_PROBLEMS))?));
         }
         entries.push(Box::new(PredefinedMenuItem::separator(app)?));
-        if let Some(url) = state.pull_requests.get(&project.path) {
-            entries.push(Box::new(action(&format!("pr:{url}"), "Open the pull request")?));
-        } else if !project.vulnerabilities.is_empty() {
+        let pull_requests: Vec<&PullRequest> = state.pull_requests.iter().filter(|p| p.path == project.path).collect();
+        for pull_request in &pull_requests {
+            let status = pull_request.status().map(|s| format!(" ({s})")).unwrap_or_default();
+            entries.push(Box::new(action(&format!("pr:{}", pull_request.url), &format!("Open {}{status}", pull_request.number()))?));
+        }
+        if !project.vulnerabilities.is_empty() && !pull_requests.iter().any(|p| p.replaces_fix()) {
             let label = if state.updating.as_deref() == Some(project.name.as_str()) {
                 "Updating…"
             } else {
@@ -652,6 +692,16 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
         items.push(Box::new(action("dashboard", &format!("and {more} more in the dashboard…"))?));
     }
 
+    if !state.pull_requests.is_empty() {
+        items.push(Box::new(PredefinedMenuItem::separator(app)?));
+        let mut entries: Vec<Box<dyn IsMenuItem<Wry>>> = Vec::new();
+        for pull_request in &state.pull_requests {
+            entries.push(Box::new(action(&format!("pr:{}", pull_request.url), &pull_request_label(pull_request))?));
+        }
+        let refs: Vec<&dyn IsMenuItem<Wry>> = entries.iter().map(|i| i.as_ref()).collect();
+        items.push(Box::new(Submenu::with_items(app, format!("Orchard's pull requests ({})", state.pull_requests.len()), true, &refs)?));
+    }
+
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
     items.push(Box::new(MenuItem::with_id(app, "check", "Check now", !state.checking, None::<&str>)?));
     items.push(Box::new(action("dashboard", "Open dashboard")?));
@@ -662,6 +712,12 @@ fn build_menu(app: &AppHandle, state: &View, start_at_login: bool) -> tauri::Res
     items.push(Box::new(action("quit", "Quit Orchard")?));
 
     Ok((menu(&items)?, Some(status_item)))
+}
+
+/// "billing-api #12 — checks passed"
+fn pull_request_label(pull_request: &PullRequest) -> String {
+    let status = pull_request.status().map(|s| format!(" — {s}")).unwrap_or_default();
+    format!("{} {}{status}", pull_request.project, pull_request.number())
 }
 
 /// Update one project's vulnerable packages in a pull request, after showing what will happen.
@@ -684,8 +740,14 @@ fn fix(app: &AppHandle, path: &str) {
 
     app.state::<Mutex<AppState>>().lock().unwrap().updating = None;
     match result {
-        Ok(Some(PullRequest { url, warning })) => {
-            app.state::<Mutex<AppState>>().lock().unwrap().pull_requests.insert(path.to_string(), url);
+        Ok(Some(Opened { url, warning })) => {
+            {
+                let state = app.state::<Mutex<AppState>>();
+                let mut state = state.lock().unwrap();
+                state.pull_requests.retain(|p| p.url != url);
+                let opened = PullRequest { project: name.clone(), path: path.to_string(), url, is_update: true, state: State::Unknown };
+                state.pull_requests.insert(0, opened);
+            }
             let body = "Review it and merge it when you're ready. It's in the menu too.";
             let _ = app
                 .notification()
@@ -708,14 +770,15 @@ fn fix(app: &AppHandle, path: &str) {
     }
 }
 
-struct PullRequest {
+/// A pull request that an update opened
+struct Opened {
     url: String,
     /// What the update could not fix, such as "Still vulnerable: laravel/framework"
     warning: Option<String>,
 }
 
 /// Returns the pull request, None if the update was cancelled, or why it failed.
-fn fix_project(app: &AppHandle, path: &str, name: &str) -> Result<Option<PullRequest>, String> {
+fn fix_project(app: &AppHandle, path: &str, name: &str) -> Result<Option<Opened>, String> {
     let update = ["update", "--path", path, "--security", "--pull-request"];
 
     // First ask Orchard what it would do, which changes nothing
@@ -754,7 +817,7 @@ fn fix_project(app: &AppHandle, path: &str, name: &str) -> Result<Option<PullReq
     let project = result["projects"].get(0).ok_or("Orchard did not report on the project.")?;
     match (project["status"].as_str(), project["pull_request"].as_str()) {
         (Some("success"), Some(url)) => {
-            Ok(Some(PullRequest { url: url.to_string(), warning: project["warning"].as_str().map(String::from) }))
+            Ok(Some(Opened { url: url.to_string(), warning: project["warning"].as_str().map(String::from) }))
         }
         _ => Err(explain(project)),
     }
@@ -838,6 +901,9 @@ fn debug(state: &View, health: Health, start_at_login: bool) {
         for problem in project.problems.iter().take(MAX_PROBLEMS) {
             eprintln!("[menu]       {}", problem.label);
         }
+    }
+    for pull_request in &state.pull_requests {
+        eprintln!("[menu]   pull request: {}", pull_request_label(pull_request));
     }
 }
 
@@ -1063,7 +1129,7 @@ mod tests {
             checked: Some(SystemTime::now()),
             notifications: true,
             updating: None,
-            pull_requests: BTreeMap::new(),
+            pull_requests: Vec::new(),
         };
         let projects = parse_problems(&check_output());
 
